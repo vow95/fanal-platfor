@@ -135,6 +135,8 @@ class NmapRun:
     nmap_version: str | None
     hosts: tuple[HostResult, ...]
     truncated: bool
+    hosts_up: int | None = None      # from <runstats><hosts up=.. down=..>; None if missing
+    hosts_down: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -309,6 +311,8 @@ def parse(raw: RawResult | bytes) -> NmapRun:
         truncated = True
     version: str | None = None
     hosts: list[HostResult] = []
+    hosts_up: int | None = None
+    hosts_down: int | None = None
     first = True
     for event, elem in parser.read_events():
         if first:
@@ -316,12 +320,14 @@ def parse(raw: RawResult | bytes) -> NmapRun:
                 raise ValueError("not nmap XML output")
             version = elem.get("version")
             first = False
+        if event == "end" and elem.tag == "hosts" and elem.get("up") is not None:
+            hosts_up, hosts_down = int(elem.get("up", "0")), int(elem.get("down", "0"))
         if event == "end" and elem.tag == "host":
             hosts.append(_parse_host(elem))
             elem.clear()
     if first:
         raise ValueError("not nmap XML output")
-    return NmapRun(version, tuple(hosts), truncated)
+    return NmapRun(version, tuple(hosts), truncated, hosts_up, hosts_down)
 
 
 def _parse_host(elem: ET.Element) -> HostResult:
@@ -377,6 +383,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {s.port:>5}/{s.protocol:<4} {s.name:<12} {detail}")
     total = sum(len(h.open_services) for h in result.hosts)
     print(f"\n{len(result.hosts)} host(s), {total} open port(s); nmap {result.nmap_version}")
+    if result.hosts_down:
+        print(f"NOTE: {result.hosts_down} target host(s) did not answer (down, off, or a different IP). "
+              "Check with: ping <ip>  or  nmap -sn 192.168.56.0/24", file=sys.stderr)
     if raw.stopped_reason:
         print(f"WARNING: nmap was stopped ({raw.stopped_reason}); results may be incomplete", file=sys.stderr)
         return 1

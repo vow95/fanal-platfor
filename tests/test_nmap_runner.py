@@ -241,3 +241,29 @@ def test_real_subprocess_path_end_to_end(tmp_path, monkeypatch):
               clock=lambda: START + timedelta(seconds=1))
     assert raw.returncode == 0 and raw.stopped_reason is None
     assert len(parse(raw).hosts[0].open_services) == 23
+
+
+def test_parse_reports_hosts_up_and_down():
+    assert (parse(FIXTURE.read_bytes()).hosts_up, parse(FIXTURE.read_bytes()).hosts_down) == (1, 0)
+    # What real nmap writes when the target is off: no <host> element, runstats says down=1.
+    down = (b'<?xml version="1.0"?><!DOCTYPE nmaprun><nmaprun scanner="nmap" version="7.99">'
+            b'<runstats><finished elapsed="2.01" exit="success"/><hosts up="0" down="1" total="1"/>'
+            b'</runstats></nmaprun>')
+    result = parse(down)
+    assert result.hosts == () and result.hosts_up == 0 and result.hosts_down == 1
+
+
+def test_cli_explains_when_host_is_down(tmp_path, monkeypatch, capsys):
+    import sys
+    from cybrx import config
+    down = tmp_path / "down.xml"
+    down.write_text('<?xml version="1.0"?><!DOCTYPE nmaprun><nmaprun scanner="nmap" version="7.99">'
+                    '<runstats><hosts up="0" down="1" total="1"/></runstats></nmaprun>')
+    fake_nmap = tmp_path / "nmap"
+    fake_nmap.write_text(f"#!{sys.executable}\nimport sys, shutil\na = sys.argv[1:]\n"
+                         f"shutil.copy({str(down)!r}, a[a.index('-oX') + 1])\n")
+    fake_nmap.chmod(0o755)
+    monkeypatch.setattr(config, "NMAP_BINARY", str(fake_nmap))
+    assert nr.main(["--by", "Lab owner", "192.168.56.104"]) == 0
+    err = capsys.readouterr().err
+    assert "did not answer" in err
