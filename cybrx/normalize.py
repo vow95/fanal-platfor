@@ -19,7 +19,7 @@ import argparse
 import hashlib
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Iterable
 
@@ -251,12 +251,34 @@ def _make(*, title: str, category: str, severity: str, cvss: float | None, cve: 
 
 # --- nuclei --------------------------------------------------------------------------------------
 
+# FTP's built-in anonymous accounts accept any password, so a "weak credential" login with one of
+# these names is really anonymous access. Example: ftp-weak-credentials "ftp / 123456" becomes a
+# proof on the FTP Anonymous Login finding, not a separate High "credential weakness".
+FTP_ANONYMOUS_USERS = frozenset({"ftp", "anonymous"})
+_FTP_ANON_NOTE = "anonymous account (accepts any password)"
+
+
+def _fold_ftp_anonymous(r: NucleiResult) -> tuple[NucleiResult, str | None]:
+    """Re-file an anonymous ftp-weak-credentials login under ftp-anonymous-login."""
+    if r.template_id != "ftp-weak-credentials":
+        return r, None
+    user = next((v for k, v in r.meta if k.lower() in _USER_KEYS), "")
+    if user.strip().lower() not in FTP_ANONYMOUS_USERS:
+        return r, None
+    return replace(
+        r, template_id="ftp-anonymous-login", name="FTP Anonymous Login", severity="medium",
+        cvss_score=None, cvss_metrics=None, cve=(), cwe=(), remediation="",
+        description="The FTP server allows anonymous login, so anyone can connect without an account.",
+    ), _FTP_ANON_NOTE
+
+
 def from_nuclei(run: NucleiRun, observed_at: datetime | None = None) -> list[Finding]:
     """Group nuclei results into findings: one per host + port + template, many proofs."""
     fallback = observed_at or datetime.now(timezone.utc)
     groups: dict[str, list[tuple[NucleiResult, int | None, str | None]]] = {}
     for r in run.results:
-        port, note = r.port, None
+        r, note = _fold_ftp_anonymous(r)
+        port = r.port
         if r.template_id in PORT_OVERRIDES and r.port != PORT_OVERRIDES[r.template_id][0]:
             port, template = PORT_OVERRIDES[r.template_id]
             note = template.format(port=r.port)

@@ -32,4 +32,9 @@ None of the exploit-style templates is tagged `intrusive`, so tag filters alone 
 - Exploit-style results can depend on the target's state: the vsftpd check found the backdoor once and missed it
   eight minutes later (port 6200 likely still held by the first shell). High/Critical findings therefore keep
   `needs_validation` until re-checked.
+- FTP's built-in anonymous accounts (`ftp`, `anonymous`) accept any password, so an `ftp-weak-credentials` login
+  with one of them is anonymous access, not a weak password. The normalizer files it as a proof on
+  `ftp-anonymous-login` (Medium) instead of a High credential finding. *Example:* the first lab run had four
+  "ftp / <any password>" logins; they now appear under FTP Anonymous Login. Real logins (`msfadmin / m*****`)
+  stay in their own High finding.
 - Customers may see failed-login entries in their logs from default-password checks; the report appendix says so.

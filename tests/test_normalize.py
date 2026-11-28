@@ -69,18 +69,50 @@ def test_redact_inline_secrets_and_long_text():
 
 # --- One finding, many proofs (D-13) ------------------------------------------------------------------
 
+def by_rule(findings):
+    return {f.rule_id: f for f in findings}
+
+
 def test_repeated_matches_become_one_finding_with_proofs():
-    (finding,) = from_nuclei(weak_ftp_run(), WHEN)
-    assert finding.rule_id == "ftp-weak-credentials" and finding.port == 21
-    assert len(finding.evidence) == 8
+    finding = by_rule(from_nuclei(weak_ftp_run(), WHEN))["ftp-weak-credentials"]
+    assert finding.port == 21
+    assert len(finding.evidence) == 6          # 8 logins minus the 2 anonymous ones
     details = [e.detail for e in finding.evidence]
     assert "login accepted: msfadmin / m*****" in details
-    assert "login accepted: anonymous / (empty password)" in details
+
+
+# --- FTP anonymous accounts (real lab run: 4 x "ftp / <any password>") --------------------------------
+
+def test_anonymous_ftp_logins_fold_into_anonymous_finding():
+    found = by_rule(from_nuclei(weak_ftp_run(), WHEN))
+    anon = found["ftp-anonymous-login"]
+    assert anon.severity == "medium" and anon.title == "FTP Anonymous Login"
+    details = [e.detail for e in anon.evidence]
+    assert "login accepted: ftp / f*****; anonymous account (accepts any password)" in details
+    assert "login accepted: anonymous / (empty password); anonymous account (accepts any password)" in details
+    assert all("ftp /" not in e.detail and "anonymous /" not in e.detail
+               for e in found["ftp-weak-credentials"].evidence)
+
+
+def test_only_anonymous_logins_leave_no_weak_credential_finding():
+    rows = tuple(result("ftp-weak-credentials", name="FTP Service - Credential Weakness",
+                        meta=(("username", "ftp"), ("password", p))) for p in ("123456", "pass", "demo", "x"))
+    anon_check = result("ftp-anonymous-login", name="FTP Anonymous Login", severity="medium")
+    (finding,) = from_nuclei(NucleiRun((anon_check,) + rows, False, 0, 0), WHEN)
+    assert finding.rule_id == "ftp-anonymous-login" and finding.severity == "medium"
+    assert finding.risk_rating == "medium" and not finding.needs_validation
+    assert len(finding.evidence) == 5
+    assert finding.fingerprint == nz.fingerprint(HOST, 21, "ftp-anonymous-login")
+
+
+def test_anonymous_fold_works_without_the_anonymous_check():
+    row = result("ftp-weak-credentials", meta=(("username", "Anonymous"), ("password", "guest")))
+    (finding,) = from_nuclei(NucleiRun((row,), False, 0, 0), WHEN)
+    assert finding.rule_id == "ftp-anonymous-login" and finding.cvss is None
 
 
 def test_no_real_password_anywhere_in_the_finding():
-    (finding,) = from_nuclei(weak_ftp_run(), WHEN)
-    dumped = json.dumps(dataclasses.asdict(finding))
+    dumped = json.dumps([dataclasses.asdict(f) for f in from_nuclei(weak_ftp_run(), WHEN)])
     for user, password in LOGINS:
         if password:
             # the username is shown; the password after "/" never is (msfadmin/msfadmin shares the text)
