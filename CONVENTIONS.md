@@ -92,7 +92,7 @@ Customer → Group → Scope → Asset → Scan → Finding
 | `tool` | str | Source tool | `nuclei` |
 | `rule_id` | str | Tool's check ID | `CVE-2011-2523` (nuclei template id) |
 | `description` | str | What it is | |
-| `evidence` | list[Evidence] | One item per match (D-13), each redacted: `{detail, matched_at, tool, observed_at}`. Passwords masked to first and last character; command output (e.g. `/etc/passwd` lines) replaced by a summary | `[{"detail": "login accepted: msfadmin / m******n", "matched_at": "192.168.56.104:21", …}]` |
+| `evidence` | list[Evidence] | One item per match (D-13), each redacted: `{detail, matched_at, tool, observed_at}`. Passwords reduced to their first character plus a fixed `*****` (length hidden); command output (e.g. `/etc/passwd` lines) replaced by a summary | `[{"detail": "login accepted: msfadmin / m*****", "matched_at": "192.168.56.104:21", …}]` |
 | `remediation` | str | How to fix | `Upgrade vsftpd to a maintained version` |
 | `references` | list[str] | Links | NVD URL |
 | `compliance_tags` | list[str] | Framework mappings (for future PCI/governance modules) | `["PCI-DSS-6.3.3"]` |

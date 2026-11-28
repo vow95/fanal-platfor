@@ -5,9 +5,9 @@ Nothing downstream (store, report) reads raw tool output, only these Findings.
 - One finding per host + port + check (fingerprint); every repeated match becomes an
   evidence item under it (D-13). Example: 8 x ftp-weak-credentials on 192.168.56.104:21
   -> 1 finding with 8 proofs.
-- Evidence is redacted before it exists (SBD-44): passwords masked to their first and last
-  character ("msfadmin" -> "m******n"), /etc/passwd-style command output replaced by a
-  summary, long values cut.
+- Evidence is redacted before it exists (SBD-44): passwords reduced to their first character
+  and a fixed "*****" ("msfadmin" -> "m*****", length hidden), /etc/passwd-style command
+  output replaced by a summary, long values cut.
 - High/Critical findings start with needs_validation = True (SPEC.md §6, step 4).
 - nmap output gives the asset inventory, plus findings for a few services that are risky
   just by being open (a root bind shell, telnet, r-services) that nuclei does not flag.
@@ -42,7 +42,7 @@ PORT_OVERRIDES = {"CVE-2011-2523": (21, "backdoor shell reachable on port {port}
 @dataclass(frozen=True)
 class Evidence:
     """One proof of a finding, already redacted. Example:
-    Evidence("login accepted: msfadmin / m******n", "192.168.56.104:21", "nuclei", "2026-11-28T22:40:11Z")
+    Evidence("login accepted: msfadmin / m*****", "192.168.56.104:21", "nuclei", "2026-11-28T22:40:11Z")
     """
 
     detail: str
@@ -116,11 +116,13 @@ _INLINE_SECRET_RE = re.compile(r"(?i)\b(password|passwd|pwd|pass|token|secret|ap
 
 
 def mask(value: str) -> str:
-    """Keep only the first and last character. Example: "msfadmin" -> "m******n", "ab" -> "**"."""
+    """Keep only the first character, then a fixed 5 stars, so the length is hidden too.
+
+    Example: "msfadmin" -> "m*****", "123456" -> "1*****", "ab" -> "a*****", "" -> "".
+    (Showing the last character and the length gave weak passwords away: "1****6" is 123456.)
+    """
     value = str(value)
-    if len(value) <= 2:
-        return "*" * len(value)
-    return value[0] + "*" * (len(value) - 2) + value[-1]
+    return value[:1] + "*****" if value else ""
 
 
 def redact_text(text: str) -> str:
@@ -136,27 +138,46 @@ def redact_text(text: str) -> str:
     return text if len(text) <= MAX_DETAIL_CHARS else text[:MAX_DETAIL_CHARS] + "…"
 
 
+_USER_KEYS = ("username", "usernames", "user", "users", "login")
+# Variables nuclei fills in for every request: not evidence, only noise in a report.
+_NOISE_KEYS = {"fqdn", "host", "hostname", "port", "ip", "baseurl", "rooturl", "scheme", "input",
+               "dn", "rdn", "tld", "sd", "url", "domain", "interactsh-url"}
+_VERSION_RE = re.compile(r"^v?\d+(\.\d+){1,3}[a-z0-9.-]*$", re.I)
+
+
 def _evidence_detail(result: NucleiResult, extra: str | None = None) -> str:
+    """One readable, redacted line of proof.
+
+    Examples: "login accepted: postgres / p*****; database: template1";
+    "version detected: 2.3.4 (version match, not an active test)";
+    "confirmed by check CVE-2004-2687".
+    """
     parts: list[str] = []
-    meta = dict(result.meta)
-    user = next((meta[k] for k in ("username", "user", "login") if k in meta), None)
-    password = next((v for k, v in meta.items() if _SECRET_KEY_RE.search(k)), None)
+    meta = {k: v for k, v in result.meta if k.lower() not in _NOISE_KEYS}
+    user = next((meta[k] for k in meta if k.lower() in _USER_KEYS), None)
+    password = next((meta[k] for k in meta if _SECRET_KEY_RE.search(k)), None)
     if user is not None or password is not None:
         shown_pw = mask(password) if password else "(empty password)"
-        parts.append(f"login accepted: {user if user is not None else '?'} / {shown_pw}")
+        parts.append(f"login accepted: {user if user is not None else '(unknown user)'} / {shown_pw}")
     for k, v in meta.items():
-        if k in ("username", "user", "login") or _SECRET_KEY_RE.search(k):
+        if k.lower() in _USER_KEYS or _SECRET_KEY_RE.search(k):
             continue
         parts.append(f"{k}: {redact_text(v)}")
-    if result.extracted_results:
-        joined = "\n".join(result.extracted_results)
-        parts.append(redact_text(joined) if _PASSWD_LINE_RE.search(joined) else
-                     "extracted: " + redact_text(", ".join(result.extracted_results)))
+    extracted = [e for e in result.extracted_results if e.strip()]
+    if extracted:
+        joined = "\n".join(extracted)
+        if _PASSWD_LINE_RE.search(joined):
+            parts.append(redact_text(joined))
+        elif all(_VERSION_RE.match(e.strip()) for e in extracted):
+            parts.append(f"version detected: {', '.join(e.strip() for e in extracted)} "
+                         "(version match, not an active test)")
+        else:
+            parts.append("extracted: " + redact_text(", ".join(extracted)))
     if result.matcher_name:
         parts.append(f"matcher: {result.matcher_name}")
     if extra:
         parts.append(extra)
-    detail = "; ".join(parts) or "matched"
+    detail = "; ".join(parts) or f"confirmed by check {result.template_id}"
     return detail if len(detail) <= MAX_DETAIL_CHARS else detail[:MAX_DETAIL_CHARS] + "…"
 
 

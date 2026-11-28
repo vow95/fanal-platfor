@@ -114,7 +114,7 @@ A nightly job syncs all feeds into the database. Stored results can be re-matche
 **One finding, many proofs (D-13).** A vulnerability on one host and port is **one** finding, however many times
 the tool matched it. Each match becomes an evidence item under that finding.
 *Example:* nuclei reports `ftp-weak-credentials` 8 times on `192.168.56.104:21` (one per working login) →
-one finding "FTP Service - Credential Weakness" with 8 proofs (`msfadmin / m******n`, `user / u**r`, …).
+one finding "FTP Service - Credential Weakness" with 8 proofs (`msfadmin / m*****`, `user / u*****`, …).
 
 **Two report layouts — the customer chooses (D-13):**
 

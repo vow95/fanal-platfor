@@ -50,7 +50,8 @@ def weak_ftp_run() -> NucleiRun:
 
 # --- Masking and redaction (SBD-44) ---------------------------------------------------------------
 
-@pytest.mark.parametrize("value, masked", [("msfadmin", "m******n"), ("user", "u**r"), ("ab", "**"), ("", "")])
+@pytest.mark.parametrize("value, masked", [("msfadmin", "m*****"), ("123456", "1*****"), ("password123", "p*****"),
+                                           ("ab", "a*****"), ("", "")])
 def test_mask(value, masked):
     assert mask(value) == masked
 
@@ -61,8 +62,8 @@ def test_redact_passwd_output():
 
 
 def test_redact_inline_secrets_and_long_text():
-    assert redact_text("db password=hunter2 ok") == "db password=h*****2 ok"
-    assert redact_text("token: abcdef123") == "token=a*******3"
+    assert redact_text("db password=hunter2 ok") == "db password=h***** ok"
+    assert redact_text("token: abcdef123") == "token=a*****"
     assert len(redact_text("x" * 1000)) <= nz.MAX_DETAIL_CHARS + 1
 
 
@@ -73,7 +74,7 @@ def test_repeated_matches_become_one_finding_with_proofs():
     assert finding.rule_id == "ftp-weak-credentials" and finding.port == 21
     assert len(finding.evidence) == 8
     details = [e.detail for e in finding.evidence]
-    assert "login accepted: msfadmin / m******n" in details
+    assert "login accepted: msfadmin / m*****" in details
     assert "login accepted: anonymous / (empty password)" in details
 
 
@@ -219,3 +220,46 @@ def test_nuclei_meta_is_parsed():
                        "meta": {"username": "msfadmin", "password": "msfadmin"}}) + "\n"
     (r,) = nuclei_runner.parse(line.encode(), scanned=[HOST]).results
     assert dict(r.meta) == {"username": "msfadmin", "password": "msfadmin"}
+
+
+# --- Shapes from the real lab scan (2026-11-28) -------------------------------------------------------
+
+def test_mask_hides_length():
+    assert mask("123456") == mask("1234567890") == "1*****"
+
+
+def test_real_postgres_meta_shape():
+    # Real nuclei: plural keys plus request variables (FQDN, Host, Hostname, Port).
+    meta = (("FQDN", HOST), ("Host", HOST), ("Hostname", f"{HOST}:5432"), ("Port", "5432"),
+            ("database", "template1"), ("passwords", "postgres"), ("usernames", "postgres"))
+    (f,) = from_nuclei(NucleiRun((result("pgsql-default-db", port=5432, meta=meta),), False, 0, 0), WHEN)
+    assert f.evidence[0].detail == "login accepted: postgres / p*****; database: template1"
+
+
+def test_real_vnc_meta_without_username():
+    meta = (("FQDN", HOST), ("Port", "5900"), ("passwords", "password123"))
+    (f,) = from_nuclei(NucleiRun((result("vnc-default-login", port=5900, meta=meta),), False, 0, 0), WHEN)
+    assert f.evidence[0].detail == "login accepted: (unknown user) / p*****"
+
+
+def test_version_only_match_says_so():
+    row = result("CVE-2021-30047", extracted=("2.3.4",), cve=("CVE-2021-30047",))
+    (f,) = from_nuclei(NucleiRun((row,), False, 0, 0), WHEN)
+    assert f.evidence[0].detail == "version detected: 2.3.4 (version match, not an active test)"
+
+
+def test_proof_without_details_names_the_check():
+    (f,) = from_nuclei(NucleiRun((result("CVE-2004-2687", port=3632),), False, 0, 0), WHEN)
+    assert f.evidence[0].detail == "confirmed by check CVE-2004-2687"
+
+
+def test_port_comes_from_matched_at_not_nucleis_port_field():
+    # Real Ghostcat line: matched at :8009 while nuclei's "port" field said 80.
+    line = json.dumps({"template-id": "CVE-2020-1938", "info": {"name": "Ghostcat", "severity": "critical"},
+                       "host": HOST, "port": "80", "ip": HOST, "matched-at": f"{HOST}:8009"}) + "\n"
+    (r,) = nuclei_runner.parse(line.encode(), scanned=[HOST]).results
+    assert r.port == 8009
+    url = json.dumps({"template-id": "phpinfo-files", "info": {"name": "x", "severity": "low"},
+                      "host": f"http://{HOST}", "port": "80", "ip": HOST,
+                      "matched-at": f"http://{HOST}:8180/phpinfo.php"}) + "\n"
+    assert nuclei_runner.parse(url.encode(), scanned=[HOST]).results[0].port == 8180

@@ -252,21 +252,33 @@ def _as_tuple(value: Any) -> tuple[str, ...]:
 
 
 def _port(item: dict) -> int | None:
+    """The port the match happened on.
+
+    An explicit port in "matched-at" wins: nuclei's own "port" field can hold the target's
+    default port instead (real example: Ghostcat matched at 192.168.56.104:8009, "port": "80").
+    """
+    matched = item.get("matched-at") or ""
+    try:
+        if "://" in matched:
+            if urlsplit(matched).port:
+                return urlsplit(matched).port
+        elif matched.count(":") == 1:
+            return int(matched.rsplit(":", 1)[1])
+    except ValueError:
+        pass
     port = item.get("port")
     if port not in (None, ""):
         try:
             return int(port)
         except (TypeError, ValueError):
             pass
-    matched = item.get("matched-at") or item.get("host") or ""
-    try:
-        if "://" in matched:
-            parts = urlsplit(matched)
-            return parts.port or {"http": 80, "https": 443}.get(parts.scheme)
-        if matched.count(":") == 1:
-            return int(matched.rsplit(":", 1)[1])
-    except ValueError:
-        pass
+    for value in (matched, item.get("host") or ""):
+        if "://" in value:
+            try:
+                parts = urlsplit(value)
+                return parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+            except ValueError:
+                pass
     return None
 
 
