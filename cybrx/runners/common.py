@@ -155,3 +155,41 @@ def supervise(
             output = fh.read(max_output_bytes)
     stderr = stderr_path.read_bytes()[:10_000].decode("utf-8", "replace") if stderr_path.exists() else ""
     return Supervised(proc.returncode, reason, output, stderr)
+
+
+def save_raw(path: str | Path, tool: str, raw: Any) -> Path:
+    """Lab only: save one run's raw output so it can be normalised again later.
+
+    The file can hold sensitive output (working passwords, command output), so it is
+    created readable by the owner only (0600) and never overwrites an existing file.
+    Example: save_raw("scans/nuclei-2026-11-28.json", "nuclei", raw)
+    """
+    import os
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = getattr(raw, "output", None)
+    if body is None:
+        body = getattr(raw, "xml", b"")
+    record = {
+        "tool": tool,
+        "command": list(raw.command),
+        "targets": list(raw.targets),
+        "started_at": raw.started_at.isoformat(),
+        "finished_at": raw.finished_at.isoformat(),
+        "stopped_reason": raw.stopped_reason,
+        "output": body.decode("utf-8", "replace"),
+    }
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(record, fh)
+    return path
+
+
+def load_raw(path: str | Path) -> dict:
+    """Read a file written by save_raw. Returns its dict with "output" as bytes."""
+    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    if record.get("tool") not in ("nmap", "nuclei"):
+        raise ValueError(f"{path}: not a saved CybrX run")
+    record["output"] = record["output"].encode("utf-8")
+    return record

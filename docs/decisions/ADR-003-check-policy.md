@@ -26,7 +26,7 @@ None of the exploit-style templates is tagged `intrusive`, so tag filters alone 
 
 ## Consequences
 - Findings from default-password checks contain working credentials: evidence must mask passwords
-  (CONVENTIONS.md, `evidence`; SBD-44). *Example:* `msfadmin / ms****in`.
+  (CONVENTIONS.md, `evidence`; SBD-44). *Example:* `msfadmin / m******n`.
 - Exploit output (e.g. `/etc/passwd` lines from the vsftpd check) is never stored verbatim; evidence records a
   summary such as "command executed as root via backdoor shell on port 6200".
 - Exploit-style results can depend on the target's state: the vsftpd check found the backdoor once and missed it

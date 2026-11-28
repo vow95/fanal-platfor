@@ -40,7 +40,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 from cybrx import config
-from cybrx.runners.common import log_refused, select_addresses, supervise, utcnow
+from cybrx.runners.common import log_refused, save_raw, select_addresses, supervise, utcnow
 from cybrx.scope import Decision, Resolver, Scope, check_targets, default_resolver
 
 logger = logging.getLogger("cybrx.nuclei")
@@ -130,6 +130,7 @@ class NucleiResult:
     extracted_results: tuple[str, ...]
     matcher_name: str | None
     timestamp: str | None
+    meta: tuple[tuple[str, str], ...] = ()   # template variables nuclei reports, e.g. (("username", "msfadmin"), ...)
 
 
 @dataclass(frozen=True)
@@ -325,9 +326,26 @@ def parse(raw: RawResult | bytes, scanned: Iterable[str] | None = None) -> Nucle
             tags=_as_tuple(info.get("tags")),
             extracted_results=_as_tuple(item.get("extracted-results")),
             matcher_name=item.get("matcher-name"),
+            meta=_meta(item),
             timestamp=item.get("timestamp"),
         ))
     return NucleiRun(tuple(results), truncated, invalid, out_of_scope)
+
+
+def _meta(item: dict) -> tuple[tuple[str, str], ...]:
+    """Key/value details nuclei attaches to a match (e.g. the login a credential check used).
+
+    Raw values are kept here; the normalizer masks secrets before anything is stored or shown.
+    """
+    pairs: list[tuple[str, str]] = []
+    for key in ("meta", "metadata"):
+        value = item.get(key)
+        if isinstance(value, dict):
+            pairs.extend((str(k), str(v)) for k, v in value.items() if isinstance(v, (str, int, float)))
+    for key in ("username", "user", "password", "pass"):
+        if isinstance(item.get(key), (str, int)):
+            pairs.append((key, str(item[key])))
+    return tuple(pairs[:20])
 
 
 _SEVERITY_ORDER = {s: i for i, s in enumerate(SEVERITIES)}
@@ -342,6 +360,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--severity", default="critical,high,medium,low",
                     help="comma-separated, from: " + ",".join(SEVERITIES))
     ap.add_argument("--ids", help="only these official template IDs, e.g. CVE-2011-2523")
+    ap.add_argument("--save-raw", metavar="PATH",
+                    help="lab only: also save the raw output (owner-only file) for the normalizer")
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s", stream=sys.stderr)
@@ -352,6 +372,8 @@ def main(argv: list[str] | None = None) -> int:
     raw = run(lab_scope(args.by), args.targets, options)
     for d in raw.blocked:
         print(f"BLOCKED  {d.target}: {d.reason}", file=sys.stderr)
+    if args.save_raw and raw.stopped_reason != "no_targets":
+        print(f"Raw output saved to {save_raw(args.save_raw, "nuclei", raw)}", file=sys.stderr)
     if raw.stopped_reason == "no_targets":
         print("Nothing in scope to scan.", file=sys.stderr)
         return 2

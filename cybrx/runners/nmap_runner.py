@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from cybrx import config
-from cybrx.runners.common import log_refused, select_addresses, supervise, utcnow
+from cybrx.runners.common import log_refused, save_raw, select_addresses, supervise, utcnow
 from cybrx.scope import Decision, Resolver, Scope, check_targets, default_resolver
 
 logger = logging.getLogger("cybrx.nmap")
@@ -294,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--by", required=True, help="who authorised this lab scan (SBD-05)")
     ap.add_argument("--ports", help="e.g. 21,22,80-90 (default: top 1000 TCP ports)")
     ap.add_argument("--timing", default="T3", choices=TIMINGS)
+    ap.add_argument("--save-raw", metavar="PATH",
+                    help="lab only: also save the raw output (owner-only file) for the normalizer")
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s", stream=sys.stderr)
@@ -302,6 +304,8 @@ def main(argv: list[str] | None = None) -> int:
     raw = run(lab_scope(args.by), args.targets, NmapOptions(ports=args.ports, timing=args.timing))
     for d in raw.blocked:
         print(f"BLOCKED  {d.target}: {d.reason}", file=sys.stderr)
+    if args.save_raw and raw.stopped_reason != "no_targets":
+        print(f"Raw output saved to {save_raw(args.save_raw, "nmap", raw)}", file=sys.stderr)
     if raw.stopped_reason == "no_targets":
         print("Nothing in scope to scan.", file=sys.stderr)
         return 2
