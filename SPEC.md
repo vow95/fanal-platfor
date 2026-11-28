@@ -45,6 +45,7 @@ A group can hold targets for all three modules.
 | D-08 | PCI DSS module, governance portal and pentest portal are **out of scope** for this project; design the data model so they can plug in later (`compliance_tags`) | Decided |
 | D-09 | Internal scanning through an **outbound-only agent** installed in the customer network | Decided |
 | D-10 | **Strict IP scope:** allow-lists hold IPs/CIDRs only; denied hostnames protect their resolved IPs (`docs/decisions/ADR-002-scope-policy.md`) | Decided |
+| D-11 | **Customer-selectable scan profiles:** customers choose depth and speed from preset profiles (§7a), never raw tool settings; server-side caps always apply | Decided |
 
 New decisions are added here (or as `docs/decisions/ADR-NNN.md`) before code depends on them.
 
@@ -107,6 +108,39 @@ A nightly job syncs all feeds into the database. Stored results can be re-matche
 - PDF (HTML template → WeasyPrint), plus CSV and JSON export.
 - Structure: Executive summary → Findings (sorted by risk) → Appendix (scope, tool versions, scan configuration, glossary).
 - Never include exploit steps beyond what is needed to reproduce and verify the fix.
+
+## 7a. Scan profiles (customer-selectable)
+
+When launching a scan, the customer picks a **depth** and a **speed**. Each choice maps to fixed, validated
+runner options (`NmapOptions`, `NucleiOptions`); customers never see or type tool flags.
+
+**Depth** — how much is checked:
+
+| Depth | Ports (nmap) | Checks (nuclei) | Rough time, 1 host at Normal speed |
+|---|---|---|---|
+| Quick | Top 100 | Critical + High | Minutes |
+| Standard (default) | Top 1000 | Critical → Low | 15–30 min |
+| Thorough | All 65,535 | Critical → Info (incl. technology inventory) | 1–3 h |
+
+**Speed** — how hard the target is pushed:
+
+| Speed | nmap timing | nuclei rate limit / concurrency | When to use |
+|---|---|---|---|
+| Gentle | T2 | 10 req/s, 2 | Fragile or busy production systems |
+| Normal (default) | T3 | 50 req/s, 10 | Most scans |
+| Fast | T4 | 150 req/s, 25 (hard maximum) | Lab, test systems, or a customer-approved window |
+
+*Example:* "Quick + Fast" for a check right after a patch; "Thorough + Gentle" overnight on a production server.
+
+**Rules**
+- Only these presets are offered; each maps to options the runners already validate. A request outside them is refused.
+- Server-side caps always win: Fast never exceeds 150 req/s; plans may cap speed or depth (Phase 6).
+- Time limits scale with depth (Thorough gets a longer limit) but always exist (SBD-13).
+- **Exploit-style checks** (checks that run a command on the target to prove a flaw, e.g. the vsftpd backdoor
+  template opening a root shell on port 6200) are **not** part of any profile: they need a separate, explicit
+  opt-in recorded with the authorisation (ADR-003, to be written with task 1.4).
+- The chosen depth and speed are recorded in the audit log and shown in the report appendix.
+- Long scans show progress (templates done / total, findings so far) — scans run in the background from Phase 2.
 
 ## 8. Build phases
 
