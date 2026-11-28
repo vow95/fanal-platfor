@@ -158,7 +158,7 @@ def _evidence_detail(result: NucleiResult, extra: str | None = None) -> str:
     password = next((meta[k] for k in meta if _SECRET_KEY_RE.search(k)), None)
     if user is not None or password is not None:
         shown_pw = mask(password) if password else "(empty password)"
-        parts.append(f"login accepted: {user if user is not None else '(unknown user)'} / {shown_pw}")
+        parts.append(f"login accepted: {user if user is not None else '(password only)'} / {shown_pw}")
     for k, v in meta.items():
         if k.lower() in _USER_KEYS or _SECRET_KEY_RE.search(k):
             continue

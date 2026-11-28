@@ -239,7 +239,7 @@ def test_real_postgres_meta_shape():
 def test_real_vnc_meta_without_username():
     meta = (("FQDN", HOST), ("Port", "5900"), ("passwords", "password123"))
     (f,) = from_nuclei(NucleiRun((result("vnc-default-login", port=5900, meta=meta),), False, 0, 0), WHEN)
-    assert f.evidence[0].detail == "login accepted: (unknown user) / p*****"
+    assert f.evidence[0].detail == "login accepted: (password only) / p*****"
 
 
 def test_version_only_match_says_so():
