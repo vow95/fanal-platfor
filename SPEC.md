@@ -134,8 +134,8 @@ Each task is small, has one owner per session (Claude **or** ChatGPT builds, the
 | 0.4 | Tools on Kali: Python 3.11 venv, `nmap`, `nuclei` (`nuclei -update-templates`) | `nmap --version`, `nuclei -version` work |
 | 1.1 | `scope.py` — scope guard (allow/deny, dates, always-deny list) | Unit tests: `192.168.56.101` allowed; `8.8.8.8`, `169.254.169.254` blocked and logged |
 | 1.2 | `runners/nmap_runner.py` — run nmap safely, parse XML → Assets | Metasploitable = one host with open ports and service versions |
-| 1.3 | `runners/nuclei_runner.py` — run nuclei safely, parse JSONL | Raw nuclei results returned for lab targets |
-| 1.4 | `normalize.py` — tool output → Finding (schema in `CONVENTIONS.md`) + fingerprint | Every finding has all required fields |
+| 1.3 | `runners/nuclei_runner.py` — run nuclei safely, parse JSONL | Raw nuclei results returned for lab targets; results about non-target hosts dropped |
+| 1.4 | `normalize.py` — tool output → Finding (schema in `CONVENTIONS.md`) + fingerprint | Every finding has all required fields; evidence redacted (SBD-44) — e.g. the vsftpd template returns `/etc/passwd` lines, which must not reach a report verbatim |
 | 1.5 | `store.py` — SQLite storage with de-duplication by fingerprint | Second scan updates `last_seen`, no duplicates |
 | 1.6 | `report.py` — HTML report sorted by risk then severity | One readable page for the Metasploitable scan |
 | 1.7 | `cli.py` — `cybrx scan --group lab --targets 192.168.56.101` | One command runs 1.1 → 1.6 end to end; audit log written |
