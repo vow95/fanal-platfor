@@ -31,12 +31,13 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from cybrx import config
-from cybrx.scope import Decision, Resolver, Scope, check_targets, default_resolver, parse_target
+from cybrx.runners.common import log_refused, select_addresses, supervise, utcnow
+from cybrx.scope import Decision, Resolver, Scope, check_targets, default_resolver
 
 logger = logging.getLogger("cybrx.nmap")
 audit = logging.getLogger("cybrx.audit")
@@ -44,7 +45,6 @@ audit = logging.getLogger("cybrx.audit")
 _PORTS_RE = re.compile(r"^\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*$")
 # T0/T1 are impractically slow; T5 is aggressive enough to disrupt fragile hosts (SBD-14).
 TIMINGS = ("T2", "T3", "T4")
-_MAX_STDERR_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -140,35 +140,12 @@ class NmapRun:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 def nmap_targets(allowed: Iterable[Decision]) -> tuple[list[str], list[Decision]]:
-    """Turn allowed decisions into the addresses nmap may scan.
+    """Addresses nmap may scan: guard-checked IPs only; URLs belong to the web module.
 
-    Hostnames become the IPs the guard resolved (never the name). URLs are refused here:
-    they belong to the web module. IPv6 is refused for now: nmap needs a separate -6 run.
     Example: metasploitable.lab (resolved to 192.168.56.104) -> "192.168.56.104".
     """
-    addresses: list[str] = []
-    refused: list[Decision] = []
-    for decision in allowed:
-        target = parse_target(decision.target)
-        if target.kind == "url":
-            refused.append(Decision(decision.target, False, "URL targets belong to the web module, not nmap"))
-            continue
-        candidates = list(decision.resolved_ips) if target.kind == "hostname" else [target.host]
-        if not candidates:
-            refused.append(Decision(decision.target, False, "no checked address to scan"))
-            continue
-        for candidate in candidates:
-            if ipaddress.ip_network(candidate, strict=False).version != 4:
-                refused.append(Decision(decision.target, False, "IPv6 scanning is not supported yet"))
-                break
-        else:
-            addresses.extend(c for c in candidates if c not in addresses)
-    return addresses, refused
+    return select_addresses(allowed, accept_urls=False)
 
 
 def build_command(addresses: list[str], options: NmapOptions, xml_path: Path) -> list[str]:
@@ -193,29 +170,13 @@ def build_command(addresses: list[str], options: NmapOptions, xml_path: Path) ->
     return cmd + list(addresses)
 
 
-def _size(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except FileNotFoundError:
-        return 0
-
-
-def _stop(proc: Any) -> None:
-    proc.terminate()
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-
-
 def run(
     scope: Scope,
     targets: Iterable[str],
     options: NmapOptions | None = None,
     *,
     resolver: Resolver = default_resolver,
-    clock: Callable[[], datetime] = _utcnow,
+    clock: Callable[[], datetime] = utcnow,
     sleep: Callable[[float], None] = time.sleep,
     popen: Callable[..., Any] = subprocess.Popen,
     poll_seconds: float = 1.0,
@@ -228,9 +189,7 @@ def run(
     started = clock()
     allowed, blocked = check_targets(scope, list(targets), now=started, resolver=resolver)
     addresses, refused = nmap_targets(allowed)
-    for decision in refused:
-        logger.warning(json.dumps({"event": "target_refused", "target": decision.target,
-                                   "reason": decision.reason}))
+    log_refused(refused)
     blocked_all = tuple(blocked + refused)
 
     if not addresses:
@@ -241,55 +200,26 @@ def run(
 
     workdir = Path(tempfile.mkdtemp(prefix="cybrx-nmap-"))  # private (0700) temp directory
     try:
-        xml_path, err_path = workdir / "out.xml", workdir / "stderr.txt"
+        xml_path = workdir / "out.xml"
         cmd = build_command(addresses, options, xml_path)
         audit.info(json.dumps({
             "event": "scan_started", "tool": "nmap", "command": cmd, "targets": addresses,
             "authorised_by": scope.authorised_by, "started_at": started.isoformat(),
         }))
-        reason: str | None = None
-        with open(err_path, "wb") as err:
-            proc = popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=err, shell=False, close_fds=True)
-            try:
-                while proc.poll() is None:
-                    now = clock()
-                    if (now - started).total_seconds() > options.max_runtime_seconds:
-                        reason = "timeout"
-                    elif now > scope.ends_at:
-                        reason = "scope_expired"
-                    elif _size(xml_path) > options.max_output_bytes or _size(err_path) > _MAX_STDERR_BYTES:
-                        reason = "output_limit"
-                    if reason:
-                        _stop(proc)
-                        break
-                    sleep(poll_seconds)
-            except BaseException:
-                _stop(proc)
-                raise
-        with open(xml_path, "rb") if xml_path.exists() else _empty() as fh:
-            xml = fh.read(options.max_output_bytes)
-        stderr = err_path.read_bytes()[:10_000].decode("utf-8", "replace")
+        result = supervise(cmd, output_path=xml_path, stderr_path=workdir / "stderr.txt",
+                           scope=scope, started=started,
+                           max_runtime_seconds=options.max_runtime_seconds,
+                           max_output_bytes=options.max_output_bytes,
+                           clock=clock, sleep=sleep, popen=popen, poll_seconds=poll_seconds)
         finished = clock()
         audit.info(json.dumps({
-            "event": "scan_finished", "tool": "nmap", "returncode": proc.returncode,
-            "stopped_reason": reason, "finished_at": finished.isoformat(),
+            "event": "scan_finished", "tool": "nmap", "returncode": result.returncode,
+            "stopped_reason": result.stopped_reason, "finished_at": finished.isoformat(),
         }))
-        return RawResult(tuple(cmd), tuple(addresses), blocked_all, xml, stderr,
-                         proc.returncode, started, finished, reason)
+        return RawResult(tuple(cmd), tuple(addresses), blocked_all, result.output, result.stderr,
+                         result.returncode, started, finished, result.stopped_reason)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-
-
-class _empty:
-    def __enter__(self) -> "_empty":
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        return None
-
-    def read(self, _: int) -> bytes:
-        return b""
 
 
 def parse(raw: RawResult | bytes) -> NmapRun:

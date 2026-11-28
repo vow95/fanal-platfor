@@ -71,6 +71,11 @@ NMAP_BINARY: str = os.environ.get("CYBRX_NMAP_BINARY", "nmap")
 NMAP_MAX_RUNTIME_SECONDS: int = int(os.environ.get("CYBRX_NMAP_MAX_RUNTIME_SECONDS", "7200"))  # 2 hours
 NMAP_MAX_OUTPUT_BYTES: int = int(os.environ.get("CYBRX_NMAP_MAX_OUTPUT_BYTES", str(200 * 1024 * 1024)))
 
+# nuclei limits (SBD-13, SBD-14).
+NUCLEI_BINARY: str = os.environ.get("CYBRX_NUCLEI_BINARY", "nuclei")
+NUCLEI_MAX_RUNTIME_SECONDS: int = int(os.environ.get("CYBRX_NUCLEI_MAX_RUNTIME_SECONDS", "7200"))  # 2 hours
+NUCLEI_MAX_OUTPUT_BYTES: int = int(os.environ.get("CYBRX_NUCLEI_MAX_OUTPUT_BYTES", str(200 * 1024 * 1024)))
+
 # Largest CIDR a single target may cover (a /16 in IPv4). Bigger ranges are refused.
 MAX_CIDR_ADDRESSES: int = int(os.environ.get("CYBRX_MAX_CIDR_ADDRESSES", "65536"))
 
