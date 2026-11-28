@@ -46,6 +46,8 @@ A group can hold targets for all three modules.
 | D-09 | Internal scanning through an **outbound-only agent** installed in the customer network | Decided |
 | D-10 | **Strict IP scope:** allow-lists hold IPs/CIDRs only; denied hostnames protect their resolved IPs (`docs/decisions/ADR-002-scope-policy.md`) | Decided |
 | D-11 | **Customer-selectable scan profiles:** customers choose depth and speed from preset profiles (§7a), never raw tool settings; server-side caps always apply | Decided |
+| D-12 | **Check policy:** default-password checks always on; deep credential guessing and exploit-style checks only by explicit opt-in (`docs/decisions/ADR-003-check-policy.md`) | Decided |
+| D-13 | **One finding, many proofs:** a vulnerability on one host/port is one finding holding a list of evidence items; reports come in two customer-chosen layouts, by host and by vulnerability (§7) | Decided |
 
 New decisions are added here (or as `docs/decisions/ADR-NNN.md`) before code depends on them.
 
@@ -109,6 +111,21 @@ A nightly job syncs all feeds into the database. Stored results can be re-matche
 - Structure: Executive summary → Findings (sorted by risk) → Appendix (scope, tool versions, scan configuration, glossary).
 - Never include exploit steps beyond what is needed to reproduce and verify the fix.
 
+**One finding, many proofs (D-13).** A vulnerability on one host and port is **one** finding, however many times
+the tool matched it. Each match becomes an evidence item under that finding.
+*Example:* nuclei reports `ftp-weak-credentials` 8 times on `192.168.56.104:21` (one per working login) →
+one finding "FTP Service - Credential Weakness" with 8 proofs (`msfadmin / ms****in`, `user / u**r`, …).
+
+**Two report layouts — the customer chooses (D-13):**
+
+| Layout | Organised as | Example |
+|---|---|---|
+| **By host** | Each host, then every finding on it, sorted by risk | `192.168.56.104` → Ghostcat (Critical), Postgres empty password (Critical), weak FTP credentials (High) … |
+| **By vulnerability** | Each vulnerability once, sorted by risk; expand it to see every affected host/port and its proofs | "SSH Weak Algorithms Supported (Medium)" → expand → `10.0.0.5:22`, `10.0.0.9:22`, `10.0.0.12:2222` |
+
+Both layouts are views of the same stored findings. In HTML, "by vulnerability" entries expand and collapse; in
+PDF (which cannot expand) they are printed expanded. The executive summary and appendix are the same in both.
+
 ## 7a. Scan profiles (customer-selectable)
 
 When launching a scan, the customer picks a **depth** and a **speed**. Each choice maps to fixed, validated
@@ -136,9 +153,12 @@ runner options (`NmapOptions`, `NucleiOptions`); customers never see or type too
 - Only these presets are offered; each maps to options the runners already validate. A request outside them is refused.
 - Server-side caps always win: Fast never exceeds 150 req/s; plans may cap speed or depth (Phase 6).
 - Time limits scale with depth (Thorough gets a longer limit) but always exist (SBD-13).
-- **Exploit-style checks** (checks that run a command on the target to prove a flaw, e.g. the vsftpd backdoor
-  template opening a root shell on port 6200) are **not** part of any profile: they need a separate, explicit
-  opt-in recorded with the authorisation (ADR-003, to be written with task 1.4).
+- **Default-password checks** (a short list of known vendor defaults, nuclei tag `default-login`) run in **every**
+  profile (ADR-003).
+- **Deep credential guessing** (larger wordlists, nuclei tags `brute-force` / `bruteforce`) and **exploit-style
+  checks** (checks that run a command on the target to prove a flaw, e.g. the vsftpd backdoor template opening a
+  root shell on port 6200) are **not** part of any profile: each needs a separate, explicit opt-in recorded with the
+  authorisation (ADR-003).
 - The chosen depth and speed are recorded in the audit log and shown in the report appendix.
 - Long scans show progress (templates done / total, findings so far) — scans run in the background from Phase 2.
 
@@ -169,9 +189,9 @@ Each task is small, has one owner per session (Claude **or** ChatGPT builds, the
 | 1.1 | `scope.py` — scope guard (allow/deny, dates, always-deny list) | Unit tests: `192.168.56.101` allowed; `8.8.8.8`, `169.254.169.254` blocked and logged |
 | 1.2 | `runners/nmap_runner.py` — run nmap safely, parse XML → Assets | Metasploitable = one host with open ports and service versions |
 | 1.3 | `runners/nuclei_runner.py` — run nuclei safely, parse JSONL | Raw nuclei results returned for lab targets; results about non-target hosts dropped |
-| 1.4 | `normalize.py` — tool output → Finding (schema in `CONVENTIONS.md`) + fingerprint | Every finding has all required fields; evidence redacted (SBD-44) — e.g. the vsftpd template returns `/etc/passwd` lines, which must not reach a report verbatim |
+| 1.4 | `normalize.py` — tool output → Finding (schema in `CONVENTIONS.md`) + fingerprint | Every finding has all required fields; repeated matches merged into one finding with several evidence items; evidence redacted (SBD-44): passwords masked, `/etc/passwd`-style output removed; version-only High/Critical matches get `needs_validation` |
 | 1.5 | `store.py` — SQLite storage with de-duplication by fingerprint | Second scan updates `last_seen`, no duplicates |
-| 1.6 | `report.py` — HTML report sorted by risk then severity | One readable page for the Metasploitable scan |
+| 1.6 | `report.py` — HTML report in both layouts (by host, by vulnerability), sorted by risk then severity | Metasploitable scan readable in both layouts; repeated matches shown as one finding with several proofs |
 | 1.7 | `cli.py` — `cybrx scan --group lab --targets 192.168.56.101` | One command runs 1.1 → 1.6 end to end; audit log written |
 
 ## 10. Out of scope (for now)
