@@ -1,6 +1,6 @@
 # ADR-004: Should the fingerprint include the protocol?
 
-**Status:** Proposed, 2026-11-28 (raised by the independent review of task 1.4, item H6). Not implemented.
+**Status:** Accepted, 2026-11-29 (raised by the independent review of task 1.4, item H6; approved by the project owner before task 1.5).
 
 ## Context
 CONVENTIONS.md §5 fixes `fingerprint = sha256(asset + "|" + str(port) + "|" + rule_id)`. The protocol
@@ -16,6 +16,7 @@ Both findings get the same fingerprint, so from task 1.5 on the store would trea
 2. **Add the protocol:** `sha256(asset|protocol|port|rule_id)`. Correct for mixed TCP/UDP. Every
    fingerprint changes, so it must be decided **before task 1.5 stores anything**.
 
-## Proposal
-Option 2, decided before task 1.5 starts (no stored findings yet, so no migration).
-Until accepted, task 1.4 keeps the formula from CONVENTIONS.md §5 unchanged.
+## Decision
+Option 2: `fingerprint = sha256(asset + "|" + protocol + "|" + str(port) + "|" + rule_id)`, with an empty
+protocol when it is unknown. Implemented in task 1.4 (`normalize.fingerprint`) before task 1.5 stores anything,
+so no migration is needed. *Example:* telnet flagged on 23/tcp and 23/udp → two findings, two fingerprints.

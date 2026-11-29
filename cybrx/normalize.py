@@ -127,9 +127,19 @@ class Asset:
     services: tuple[ServiceInfo, ...] = field(default=())
 
 
-def fingerprint(asset: str, port: int | None, rule_id: str) -> str:
-    """sha256(asset + "|" + str(port) + "|" + rule_id) (CONVENTIONS.md §5)."""
-    return hashlib.sha256(f"{asset}|{port}|{rule_id}".encode()).hexdigest()
+_PROTOCOLS = ("tcp", "udp", "sctp")
+
+
+def _proto(protocol: str | None) -> str | None:
+    return protocol if protocol in _PROTOCOLS else None
+
+
+def fingerprint(asset: str, protocol: str | None, port: int | None, rule_id: str) -> str:
+    """sha256(asset|protocol|port|rule_id) (CONVENTIONS.md §5, ADR-004); unknown protocol -> "".
+
+    Example: 192.168.56.104 tcp/53 and udp/53 with the same check -> two different fingerprints.
+    """
+    return hashlib.sha256(f"{asset}|{_proto(protocol) or ''}|{port}|{rule_id}".encode()).hexdigest()
 
 
 # --- Proof text (SBD-44) ------------------------------------------------------------------------
@@ -338,14 +348,14 @@ def _make(*, title: str, category: str, severity: str, cvss: float | None, cve: 
         title=redact_text(title, MAX_TITLE_CHARS) or rule_id, category=category, severity=severity,
         cvss=cvss, cve=tuple(cves),
         likelihood=likelihood, business_impact=impact, risk_rating=risk.risk_rating(likelihood, impact),
-        asset=asset, port=port, protocol=protocol if protocol in ("tcp", "udp", "sctp") else None,
+        asset=asset, port=port, protocol=_proto(protocol),
         tool=clean(tool, 20), rule_id=rule_id,
         description=redact_text(description, MAX_DESCRIPTION_CHARS, multiline=True),
         evidence=_cap_evidence(evidence),
         remediation=redact_text(remediation, MAX_REMEDIATION_CHARS, multiline=True),
         references=_references(references),
         first_seen=_fmt(times[0]), last_seen=_fmt(times[-1]),
-        fingerprint=fingerprint(asset, port, rule_id),
+        fingerprint=fingerprint(asset, protocol, port, rule_id),
         needs_validation=severity in ("critical", "high") or uncertain_severity,
     )
 
@@ -436,7 +446,8 @@ def from_nuclei(run: NucleiRun, observed_at: datetime | None = None) -> list[Fin
             continue
         r, note = _fold_ftp_anonymous(r)
         port, port_note = _service_port(r)
-        groups.setdefault(fingerprint(r.host, port, r.template_id), []).append((r, port, port_note or note))
+        key = fingerprint(r.host, _protocol(r, port), port, r.template_id)
+        groups.setdefault(key, []).append((r, port, port_note or note))
 
     findings: list[Finding] = []
     for items in groups.values():
@@ -542,7 +553,7 @@ def from_nmap(run: NmapRun, observed_at: datetime | None = None) -> tuple[list[A
                 continue
             banner = " ".join(x for x in (s.name, s.product, s.version) if x)
             proof = _evidence(f"service detected: {redact_text(banner, 200)}", f"{address}:{s.port}", "nmap", when)
-            key = fingerprint(address, s.port, rule.rule_id)
+            key = fingerprint(address, s.protocol, s.port, rule.rule_id)
             if key in groups:
                 if proof not in groups[key][3]:
                     groups[key][3].append(proof)

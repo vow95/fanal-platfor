@@ -100,7 +100,7 @@ Customer → Group → Scope → Asset → Scan → Finding
 | `status` | enum | `open` \| `fixed` \| `accepted-risk` \| `false-positive` \| `verified` | `open` |
 | `needs_validation` | bool | High/Critical not yet re-checked | `true` |
 | `first_seen` / `last_seen` | datetime (UTC, ISO 8601) | | `2026-11-16T20:00:00Z` |
-| `fingerprint` | str | `sha256(asset + "|" + str(port) + "|" + rule_id)` | `9f2c…` |
+| `fingerprint` | str | `sha256(asset + "|" + protocol + "|" + str(port) + "|" + rule_id)`, protocol `""` when unknown (ADR-004) | `9f2c…` |
 
 **Normaliser rules (task 1.4):**
 - *Sanitising boundary (SBD-44):* every scanner-controlled string (title, description, remediation, references, `matched_at`, usernames, extracted values, nmap service fields) passes through `cybrx/sanitize.py` before it is stored or shown. Short values are allow-listed or withheld; free text is redacted and length-capped; output of command-execution checks is replaced by a fixed summary. *Example:* extracted `dGhpc2lzYXNlY3JldA…` → `extracted: [1 value(s) withheld]`.

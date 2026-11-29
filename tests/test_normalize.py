@@ -102,7 +102,7 @@ def test_only_anonymous_logins_leave_no_weak_credential_finding():
     assert finding.rule_id == "ftp-anonymous-login" and finding.severity == "medium"
     assert finding.risk_rating == "medium" and not finding.needs_validation
     assert len(finding.evidence) == 5
-    assert finding.fingerprint == nz.fingerprint(HOST, 21, "ftp-anonymous-login")
+    assert finding.fingerprint == nz.fingerprint(HOST, "tcp", 21, "ftp-anonymous-login")
 
 
 def test_anonymous_fold_works_without_the_anonymous_check():
@@ -139,7 +139,7 @@ def test_vsftpd_backdoor_reported_on_ftp_port_without_passwd_lines():
                  port=6200, cve=("CVE-2011-2523",), tags=("backdoor", "vsftpd"),
                  extracted=("root:x:0:0:root:/root:/bin/bash",))
     (f,) = from_nuclei(NucleiRun((row,), False, 0, 0), WHEN)
-    assert f.port == 21 and f.fingerprint == nz.fingerprint(HOST, 21, "CVE-2011-2523")
+    assert f.port == 21 and f.fingerprint == nz.fingerprint(HOST, "tcp", 21, "CVE-2011-2523")
     assert "backdoor shell reachable on port 6200" in f.evidence[0].detail
     assert "command output removed" in f.evidence[0].detail
     assert "root:x:0:0" not in json.dumps(dataclasses.asdict(f))

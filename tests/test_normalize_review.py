@@ -458,3 +458,20 @@ def test_nmap_cli_output_is_sanitized(monkeypatch, capsys):
     nmap_runner.main(["--by", "test", HOST])
     out, err = capsys.readouterr()
     assert "Apache password=T*****" in out and LEAK not in out + err
+
+
+# --- ADR-004: protocol is part of the fingerprint ------------------------------------------------------
+
+def test_fingerprint_includes_protocol():
+    assert nz.fingerprint(HOST, "tcp", 53, "x") != nz.fingerprint(HOST, "udp", 53, "x")
+    assert nz.fingerprint(HOST, None, 53, "x") == nz.fingerprint(HOST, "bogus", 53, "x")
+
+
+def test_same_check_on_tcp_and_udp_gives_two_findings():
+    xml = _nmap_xml(_port(23, "telnet") + _port(23, "telnet", proto="udp"))
+    _, findings = from_nmap(nmap_runner.parse(xml), WHEN)
+    assert sorted(f.protocol for f in findings) == ["tcp", "udp"]
+    assert len({f.fingerprint for f in findings}) == 2
+    tcp_dns = result("dns-check", type="network", port=53)
+    udp_dns = result("dns-check", type="dns", port=53)
+    assert len(from_nuclei(run(tcp_dns, udp_dns), WHEN)) == 2

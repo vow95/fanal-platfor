@@ -48,6 +48,7 @@ A group can hold targets for all three modules.
 | D-11 | **Customer-selectable scan profiles:** customers choose depth and speed from preset profiles (§7a), never raw tool settings; server-side caps always apply | Decided |
 | D-12 | **Check policy:** default-password checks always on; deep credential guessing and exploit-style checks only by explicit opt-in (`docs/decisions/ADR-003-check-policy.md`) | Decided |
 | D-13 | **One finding, many proofs:** a vulnerability on one host/port is one finding holding a list of evidence items; reports come in two customer-chosen layouts, by host and by vulnerability (§7) | Decided |
+| D-14 | **Protocol in the fingerprint:** `sha256(asset \| protocol \| port \| rule_id)`, so the same check on TCP and UDP gives two findings (ADR-004) | Decided |
 
 New decisions are added here (or as `docs/decisions/ADR-NNN.md`) before code depends on them.
 
