@@ -81,3 +81,8 @@ MAX_CIDR_ADDRESSES: int = int(os.environ.get("CYBRX_MAX_CIDR_ADDRESSES", "65536"
 
 # Longest target string accepted.
 MAX_TARGET_LENGTH: int = 2048
+
+# Raw scan output saved with --save-raw holds working passwords and command output (SBD-44/45).
+# It is kept this many days, then refused by the normalizer and removed by
+# `python -m cybrx.runners.common purge scans/`.
+RAW_RETENTION_DAYS: int = max(1, int(os.environ.get("CYBRX_RAW_RETENTION_DAYS", "30")))

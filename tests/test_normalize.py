@@ -222,8 +222,9 @@ def test_nmap_inventory_and_service_findings():
 # --- Saved raw runs (lab) -------------------------------------------------------------------------------
 
 def _saved(tmp_path, tool, body: bytes, targets):
-    raw = nuclei_runner.RawResult(("nuclei",), tuple(targets), (), body, "", 0, WHEN, WHEN, None) if tool == "nuclei" \
-        else nmap_runner.RawResult(("nmap",), tuple(targets), (), body, "", 0, WHEN, WHEN, None)
+    now = datetime.now(timezone.utc)     # the CLI checks retention against the real clock
+    raw = nuclei_runner.RawResult(("nuclei",), tuple(targets), (), body, "", 0, now, now, None) if tool == "nuclei" \
+        else nmap_runner.RawResult(("nmap",), tuple(targets), (), body, "", 0, now, now, None)
     return save_raw(tmp_path / f"{tool}.json", tool, raw)
 
 

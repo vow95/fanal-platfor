@@ -101,6 +101,12 @@ Customer → Group → Scope → Asset → Scan → Finding
 | `first_seen` / `last_seen` | datetime (UTC, ISO 8601) | | `2026-11-16T20:00:00Z` |
 | `fingerprint` | str | `sha256(asset + "|" + str(port) + "|" + rule_id)` | `9f2c…` |
 
+**Normaliser rules (task 1.4):**
+- *Sanitising boundary (SBD-44):* every scanner-controlled string (title, description, remediation, references, `matched_at`, usernames, extracted values, nmap service fields) passes through `cybrx/sanitize.py` before it is stored or shown. Short values are allow-listed or withheld; free text is redacted and length-capped; output of command-execution checks is replaced by a fixed summary. *Example:* extracted `dGhpc2lzYXNlY3JldA…` → `extracted: [1 value(s) withheld]`.
+- *Invalid severity:* if the tool reports no valid severity, it is derived from CVSS; with no CVSS it is `high`. Either way `needs_validation` is `true` and the description says so (fail safe, never silently `info`).
+- *Merging:* results with one fingerprint take title, description, CVSS and remediation from the most severe result; CVEs and references are combined; every distinct proof is kept, up to 50 (extra proofs are counted in a last item).
+- *Rejected results:* nuclei results with invalid fields, an invalid port, or `ip`/`host`/`matched-at` naming different hosts are dropped and counted, never attributed to another host.
+
 **Category examples:** SQL injection → `injection`; IDOR → `authorization`; default admin password → `authentication`; directory listing → `misconfiguration`; exposed `.git` folder → `exposure`; outdated OpenSSH with CVEs → `vulnerable-component`.
 
 **De-duplication rule:** same fingerprint across scans = same finding. Update `last_seen` (and evidence if changed); never insert a duplicate. A finding not seen in a later full scan of the same asset becomes `fixed` (Phase 2+).

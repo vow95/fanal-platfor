@@ -28,7 +28,11 @@ None of the exploit-style templates is tagged `intrusive`, so tag filters alone 
 - Findings from default-password checks contain working credentials: evidence must mask passwords
   (CONVENTIONS.md, `evidence`; SBD-44). *Example:* `msfadmin / m*****`.
 - Exploit output (e.g. `/etc/passwd` lines from the vsftpd check) is never stored verbatim; evidence records a
-  summary such as "command executed as root via backdoor shell on port 6200".
+  fixed summary instead: "[command output removed: 1 passwd-style line]" or "[command output not stored: 2 value(s)]".
+  This applies to the four IDs above and to any template tagged `rce`, `cmdi`, `backdoor`, `code-execution`,
+  `lfi` or `file-read`. Version matches are still shown ("version detected: 3.0.20").
+- The vsftpd proof is moved from port 6200 to the FTP service on 21 only when nuclei reports it on 6200 (the
+  backdoor's fixed port); a match on any other port keeps that port.
 - Exploit-style results can depend on the target's state: the vsftpd check found the backdoor once and missed it
   eight minutes later (port 6200 likely still held by the first shell). High/Critical findings therefore keep
   `needs_validation` until re-checked.

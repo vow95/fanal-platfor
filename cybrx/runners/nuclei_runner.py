@@ -27,6 +27,7 @@ import argparse
 import ipaddress
 import json
 import logging
+import math
 import re
 import shutil
 import subprocess
@@ -40,6 +41,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 from cybrx import config
+from cybrx.sanitize import redact_text, sanitize_url
 from cybrx.runners.common import log_refused, save_raw, select_addresses, supervise, utcnow
 from cybrx.scope import Decision, Resolver, Scope, check_targets, default_resolver
 
@@ -137,8 +139,9 @@ class NucleiResult:
 class NucleiRun:
     results: tuple[NucleiResult, ...]
     truncated: bool          # last line cut off (nuclei was stopped mid-write)
-    invalid_lines: int       # lines that were not valid nuclei JSON
+    invalid_lines: int       # lines that were not valid nuclei JSON / had invalid fields
     out_of_scope: int        # results dropped because their host was not a scanned target
+    inconsistent: int = 0    # results dropped because ip / host / matched-at disagree
 
 
 def nuclei_targets(allowed: Iterable[Decision]) -> tuple[list[str], list[Decision]]:
@@ -223,68 +226,210 @@ def run(
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+# Upper bounds on scanner-controlled values kept from one result (the normalizer caps further).
+MAX_FIELD_CHARS = 4000
+MAX_LIST_ITEMS = 50
+
+
 def _scanned_networks(targets: Iterable[str]) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     nets = []
     for t in targets:
-        host = urlsplit(t).hostname if "://" in t else t
-        nets.append(ipaddress.ip_network(host or "", strict=False))
+        try:
+            host = urlsplit(t).hostname if "://" in t else t
+            nets.append(ipaddress.ip_network(host or "", strict=False))
+        except (TypeError, ValueError):
+            logger.warning(json.dumps({"event": "unparsable_scanned_target"}))
     return nets
 
 
-def _result_host(item: dict) -> str | None:
-    """The IP a result is about: nuclei's "ip" field, else the host part of "host"/"matched-at"."""
-    for key in ("ip", "host", "matched-at"):
-        value = item.get(key)
-        if not isinstance(value, str) or not value:
-            continue
-        host = urlsplit(value).hostname if "://" in value else value.rsplit(":", 1)[0] if value.count(":") == 1 else value
-        if host:
-            return host.strip("[]")
-    return None
+def _text(value: Any, limit: int = MAX_FIELD_CHARS) -> str:
+    """A scanner value as text: strings and numbers only (not bool/dict/list), capped."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return ""
+    return str(value)[:limit]
 
 
-def _as_tuple(value: Any) -> tuple[str, ...]:
-    if value is None:
-        return ()
+def _obj(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def valid_port(value: Any) -> int | None:
+    """1-65535 as int, from an int or a string of digits; anything else -> None.
+
+    Examples: 21 -> 21; "8009" -> 8009; 0, 99999, "21a", True -> None.
+    """
+    if isinstance(value, bool):
+        return None
     if isinstance(value, str):
-        return tuple(v.strip() for v in value.split(",") if v.strip())
-    return tuple(str(v) for v in value)
+        value = value.strip()
+        if not value.isdigit():
+            return None
+    if not isinstance(value, (int, str)):
+        return None
+    port = int(value)
+    return port if 1 <= port <= 65535 else None
+
+
+def _split_host_port(value: str) -> tuple[str, str | None]:
+    """ "10.0.0.1:21" -> ("10.0.0.1", "21"); "[fe80::1]:21" -> ("fe80::1", "21"); "10.0.0.1" -> (.., None)."""
+    if value.startswith("["):
+        host, _, rest = value[1:].partition("]")
+        return host, rest[1:] if rest.startswith(":") else None
+    if value.count(":") == 1:
+        host, port = value.split(":", 1)
+        return host, port
+    return value, None
+
+
+def _destination(value: str) -> tuple[str, int | None, int | None]:
+    """(host, explicit port, scheme default port) of a URL or host[:port].
+
+    Examples: "https://10.0.0.1/a" -> ("10.0.0.1", None, 443); "10.0.0.1:21" -> ("10.0.0.1", 21, None).
+    Raises ValueError for an unparsable value or an explicit port outside 1-65535.
+    """
+    if "://" in value:
+        parts = urlsplit(value)
+        port_text = parts.netloc.rpartition("@")[2]
+        _, explicit = _split_host_port(port_text)
+        port = None
+        if explicit not in (None, ""):
+            port = valid_port(explicit)
+            if port is None:
+                raise ValueError("invalid port")
+        return parts.hostname or "", port, {"http": 80, "https": 443}.get(parts.scheme.lower())
+    host, explicit = _split_host_port(value.strip().split("/", 1)[0])
+    if explicit is None:
+        return host, None, None
+    port = valid_port(explicit)
+    if port is None:
+        raise ValueError("invalid port")
+    return host, port, None
 
 
 def _port(item: dict) -> int | None:
-    """The port the match happened on.
+    """The port the match happened on, from the most reliable source first:
 
-    An explicit port in "matched-at" wins: nuclei's own "port" field can hold the target's
-    default port instead (real example: Ghostcat matched at 192.168.56.104:8009, "port": "80").
+    1. an explicit port in "matched-at" ("192.168.56.104:8009", "http://h:8080/x");
+    2. the URL scheme of "matched-at" ("https://h/x" -> 443, "http://h/x" -> 80);
+    3. nuclei's own "port" field (it can hold the target's default port instead: real example,
+       Ghostcat matched at 192.168.56.104:8009 with "port": "80", so it only comes third);
+    4. an explicit port or scheme in "host".
+    Raises ValueError when "matched-at" holds an invalid port (e.g. :99999).
     """
-    matched = item.get("matched-at") or ""
-    try:
-        if "://" in matched:
-            if urlsplit(matched).port:
-                return urlsplit(matched).port
-        elif matched.count(":") == 1:
-            return int(matched.rsplit(":", 1)[1])
-    except ValueError:
-        pass
-    port = item.get("port")
-    if port not in (None, ""):
+    matched = _text(item.get("matched-at"))
+    if matched:
+        _, explicit, default = _destination(matched)
+        if explicit or default:
+            return explicit or default
+    port = valid_port(item.get("port")) if item.get("port") not in (None, "") else None
+    if port:
+        return port
+    host = _text(item.get("host"))
+    if host:
         try:
-            return int(port)
-        except (TypeError, ValueError):
-            pass
-    for value in (matched, item.get("host") or ""):
-        if "://" in value:
-            try:
-                parts = urlsplit(value)
-                return parts.port or {"http": 80, "https": 443}.get(parts.scheme)
-            except ValueError:
-                pass
+            _, explicit, default = _destination(host)
+            return explicit or default
+        except ValueError:
+            return None
     return None
 
 
-def parse(raw: RawResult | bytes, scanned: Iterable[str] | None = None) -> NucleiRun:
-    """Parse nuclei JSONL. Drops results about hosts that were not scanned targets.
+class _Inconsistent(ValueError):
+    """The result's ip / host / matched-at do not name one IP address."""
 
+
+def _result_host(item: dict) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """The one IP a result is about. "ip", "host" and "matched-at" must all agree.
+
+    Example: ip 192.168.56.104 with matched-at http://192.168.56.105/x -> _Inconsistent
+    (the match must not be attributed to .104). A hostname in any field cannot be checked
+    against the scope (only IPs are scanned, ADR-002) -> _Inconsistent.
+    """
+    found: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    for key in ("ip", "host", "matched-at"):
+        value = _text(item.get(key))
+        if not value:
+            continue
+        host, _, _ = _destination(value)
+        try:
+            found.add(ipaddress.ip_address(host.strip("[]")))
+        except ValueError:
+            raise _Inconsistent(f"{key} is not an IP address") from None
+    if not found:
+        raise ValueError("no host")
+    if len(found) > 1:
+        raise _Inconsistent("ip/host/matched-at name different hosts")
+    return found.pop()
+
+
+def _as_tuple(value: Any, limit: int = 500) -> tuple[str, ...]:
+    """A list (or comma-separated string) of short strings; other types and items are dropped."""
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        items = [v for v in value if isinstance(v, (str, int, float)) and not isinstance(v, bool)]
+    else:
+        return ()
+    out = tuple(str(v).strip()[:limit] for v in items if str(v).strip())
+    return out[:MAX_LIST_ITEMS]
+
+
+def valid_cvss(value: Any) -> float | None:
+    """A CVSS base score 0.0-10.0, else None. Examples: 9.8 -> 9.8; "7.5" -> 7.5; NaN, 11, -1, True -> None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        score = float(value) if isinstance(value, (int, float, str)) else None
+    except ValueError:
+        return None
+    if score is None or not math.isfinite(score) or not 0.0 <= score <= 10.0:
+        return None
+    return score
+
+
+def _to_result(item: dict, networks: list) -> NucleiResult:
+    """One validated NucleiResult, or ValueError / _Inconsistent / _OutOfScope."""
+    template_id = item.get("template-id")
+    if not isinstance(template_id, str) or not _TEMPLATE_ID_RE.match(template_id):
+        raise ValueError("bad template-id")
+    ip = _result_host(item)
+    if not any(ip.version == n.version and ip in n for n in networks):
+        raise _OutOfScope(str(ip))
+    info = _obj(item.get("info"))
+    cls = _obj(info.get("classification"))
+    return NucleiResult(
+        template_id=template_id,
+        name=_text(info.get("name"), 500),
+        severity=_text(info.get("severity"), 20).strip().lower() or "unknown",
+        type=_text(item.get("type"), 30).strip().lower(),
+        host=str(ip),
+        port=_port(item),
+        matched_at=_text(item.get("matched-at"), 2000),
+        cve=tuple(c.upper() for c in _as_tuple(cls.get("cve-id"), 30)),
+        cwe=tuple(c.upper() for c in _as_tuple(cls.get("cwe-id"), 30)),
+        cvss_score=valid_cvss(cls.get("cvss-score")),
+        cvss_metrics=_text(cls.get("cvss-metrics"), 200) or None,
+        description=_text(info.get("description")).strip(),
+        remediation=_text(info.get("remediation")).strip(),
+        references=_as_tuple(info.get("reference"), 2000),
+        tags=_as_tuple(info.get("tags"), 64),
+        extracted_results=_as_tuple(item.get("extracted-results"), 2000),
+        matcher_name=_text(item.get("matcher-name"), 200) or None,
+        meta=_meta(item),
+        timestamp=_text(item.get("timestamp"), 64) or None,
+    )
+
+
+class _OutOfScope(ValueError):
+    """The result is about a host nuclei was not given."""
+
+
+def parse(raw: RawResult | bytes, scanned: Iterable[str] | None = None) -> NucleiRun:
+    """Parse nuclei JSONL. One bad record never stops the batch; it is counted and skipped.
+
+    - invalid_lines: not JSON, not a nuclei result, or fields of the wrong type/range;
+    - out_of_scope: the result's host was not a scanned target (dropped and logged);
+    - inconsistent: ip / host / matched-at disagree, so the match cannot be attributed safely.
     scanned: the inputs nuclei was given (taken from raw.targets when raw is a RawResult).
     """
     data = raw.output if isinstance(raw, RawResult) else raw
@@ -293,7 +438,7 @@ def parse(raw: RawResult | bytes, scanned: Iterable[str] | None = None) -> Nucle
     lines = data.split(b"\n")
     truncated = bool(lines) and lines[-1].strip() != b""   # nuclei ends every result with \n
     results: list[NucleiResult] = []
-    invalid = out_of_scope = 0
+    invalid = out_of_scope = inconsistent = 0
     for i, line in enumerate(lines):
         if not line.strip():
             continue
@@ -301,62 +446,35 @@ def parse(raw: RawResult | bytes, scanned: Iterable[str] | None = None) -> Nucle
             break
         try:
             item = json.loads(line)
-            if not isinstance(item, dict) or "template-id" not in item:
+            if not isinstance(item, dict):
                 raise ValueError("not a nuclei result")
-        except ValueError:
-            invalid += 1
-            continue
-        host = _result_host(item)
-        try:
-            ip = ipaddress.ip_address(host or "")
-            in_scope = any(ip.version == n.version and ip in n for n in networks)
-        except ValueError:
-            in_scope = False
-        if not in_scope:
+            results.append(_to_result(item, networks))
+        except _OutOfScope as e:
             out_of_scope += 1
-            logger.warning(json.dumps({"event": "out_of_scope_result", "template": item.get("template-id"),
-                                       "host": str(host)[:200]}))
-            continue
-        info = item.get("info") or {}
-        cls = info.get("classification") or {}
-        score = cls.get("cvss-score")
-        results.append(NucleiResult(
-            template_id=str(item["template-id"]),
-            name=str(info.get("name", "")),
-            severity=str(info.get("severity", "unknown")).lower(),
-            type=str(item.get("type", "")),
-            host=str(ip),
-            port=_port(item),
-            matched_at=str(item.get("matched-at", "")),
-            cve=tuple(c.upper() for c in _as_tuple(cls.get("cve-id"))),
-            cwe=tuple(c.upper() for c in _as_tuple(cls.get("cwe-id"))),
-            cvss_score=float(score) if isinstance(score, (int, float)) else None,
-            cvss_metrics=cls.get("cvss-metrics"),
-            description=str(info.get("description", "")).strip(),
-            remediation=str(info.get("remediation", "")).strip(),
-            references=_as_tuple(info.get("reference")),
-            tags=_as_tuple(info.get("tags")),
-            extracted_results=_as_tuple(item.get("extracted-results")),
-            matcher_name=item.get("matcher-name"),
-            meta=_meta(item),
-            timestamp=item.get("timestamp"),
-        ))
-    return NucleiRun(tuple(results), truncated, invalid, out_of_scope)
+            logger.warning(json.dumps({"event": "out_of_scope_result", "host": str(e)[:64]}))
+        except _Inconsistent as e:
+            inconsistent += 1
+            logger.warning(json.dumps({"event": "inconsistent_result", "reason": str(e)[:100]}))
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError, OverflowError):
+            invalid += 1
+    return NucleiRun(tuple(results), truncated, invalid, out_of_scope, inconsistent)
 
 
 def _meta(item: dict) -> tuple[tuple[str, str], ...]:
     """Key/value details nuclei attaches to a match (e.g. the login a credential check used).
 
-    Raw values are kept here; the normalizer masks secrets before anything is stored or shown.
+    Raw values are kept here (bounded); the normalizer masks or withholds them before anything
+    is stored or shown.
     """
     pairs: list[tuple[str, str]] = []
     for key in ("meta", "metadata"):
         value = item.get(key)
         if isinstance(value, dict):
-            pairs.extend((str(k), str(v)) for k, v in value.items() if isinstance(v, (str, int, float)))
+            pairs.extend((str(k)[:64], _text(v, 1000)) for k, v in value.items()
+                         if isinstance(v, (str, int, float)) and not isinstance(v, bool))
     for key in ("username", "user", "password", "pass"):
-        if isinstance(item.get(key), (str, int)):
-            pairs.append((key, str(item[key])))
+        if isinstance(item.get(key), (str, int)) and not isinstance(item.get(key), bool):
+            pairs.append((key, _text(item[key], 1000)))
     return tuple(pairs[:20])
 
 
@@ -391,16 +509,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     result = parse(raw)
     for f in sorted(result.results, key=lambda r: (_SEVERITY_ORDER.get(r.severity, 9), r.matched_at)):
-        cve = f" [{', '.join(f.cve)}]" if f.cve else ""
-        print(f"{f.severity.upper():<9} {f.template_id:<32} {f.matched_at}  {f.name}{cve}")
+        cve = f" [{', '.join(redact_text(c, 30) for c in f.cve)}]" if f.cve else ""
+        print(f"{redact_text(f.severity, 10).upper():<9} {f.template_id:<32} {sanitize_url(f.matched_at)}  "
+              f"{redact_text(f.name, 200)}{cve}")
     print(f"\n{len(result.results)} finding(s) on {len(raw.targets)} target(s)")
     if result.out_of_scope:
         print(f"WARNING: {result.out_of_scope} result(s) about non-target hosts were dropped", file=sys.stderr)
+    if result.inconsistent or result.invalid_lines:
+        print(f"WARNING: {result.inconsistent} inconsistent and {result.invalid_lines} invalid result(s) "
+              "were dropped", file=sys.stderr)
     if raw.stopped_reason:
         print(f"WARNING: nuclei was stopped ({raw.stopped_reason}); results may be incomplete", file=sys.stderr)
         return 1
     if raw.returncode not in (0, None):
-        print(f"WARNING: nuclei exited with code {raw.returncode}: {raw.stderr[:500]}", file=sys.stderr)
+        print(f"WARNING: nuclei exited with code {raw.returncode}: {redact_text(raw.stderr, 500)}", file=sys.stderr)
         return 1
     return 0
 
