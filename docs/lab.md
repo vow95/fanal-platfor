@@ -54,3 +54,12 @@ After that the normaliser refuses them. Delete expired files with:
 python -m cybrx.runners.common purge scans/
 ```
 Never paste or upload these files to an AI assistant or a chat.
+
+## Findings database (task 1.5)
+
+Store saved runs in the lab database (`scans/cybrx.db`, owner-only, never pushed):
+```
+python -m cybrx.store --db scans/cybrx.db --group metasploitable scans/nmap-1.json scans/nuclei-1.json
+```
+Run it again after a new scan: existing findings are **updated** (`last_seen` moves on), never duplicated.
+*Example:* first import "24 new, 0 updated"; after a re-scan "0 new, 24 updated" (plus any genuinely new findings).
