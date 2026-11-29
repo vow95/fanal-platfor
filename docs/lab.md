@@ -66,10 +66,14 @@ Run it again after a new scan: existing findings are **updated** (`last_seen` mo
 
 ## Report (task 1.6)
 
-Build the HTML report from the database, in either layout (files are owner-only):
+Build the HTML report from the database, in either layout. Reports go into an owner-only folder (`chmod 700`)
+that is not a symlink; files are written atomically and owner-only:
 ```
-python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout host --out scans/report-host.html
-python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout vuln --out scans/report-vuln.html
+python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout host --out scans/reports/host.html
+python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout vuln --out scans/reports/vuln.html
 ```
-Add `--expanded` to open every finding (for printing). The report says DRAFT while High/Critical findings are
-unvalidated (SPEC §6).
+- Default: **internal draft**, always marked "INTERNAL DRAFT — not for customer delivery".
+- `--final`: the **customer report**. Refused (exit code 3, nothing written) while any High/Critical finding
+  needs validation or any stored value fails the sanitizing check. Validate first: status `verified` or
+  `false-positive` (`Store.set_status`; a CLI for it comes with task 1.7).
+- `--print`: every finding, proof and reference open, for printing / PDF.

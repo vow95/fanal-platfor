@@ -1,45 +1,73 @@
 """HTML vulnerability report in two layouts (task 1.6, SPEC.md §7, D-13).
 
-- Layout "host": each host, then every finding on it, sorted by risk then severity.
-  Example: 192.168.56.104 -> FND-001 VSFTPD backdoor (High risk), FND-002 Samba RCE, ...
-- Layout "vuln": each vulnerability (tool + check) once, sorted by its highest risk; expand it to
-  see every affected host/port and its proofs.
-  Example: "SSH Weak Algorithms Supported" -> expand -> 10.0.0.5:22, 10.0.0.9:22.
-Both layouts show the same findings with the same IDs (FND-001 ...), assigned in risk order.
+- Layout "host": every scanned host, then every finding on it, in risk order. Hosts with no
+  reportable findings are listed and labelled as such.
+  Example: 192.168.56.104 -> FND-001 VSFTPD backdoor (High risk), FND-002 ...
+- Layout "vuln": each vulnerability (tool + check) once; expand it to see every affected
+  host/port. Details that differ between hosts (CVEs, description, fix, references) are shown
+  under each host; details identical everywhere are shown once.
+  Example: "SSH Weak Algorithms Supported" -> 10.0.0.5:22, 10.0.0.9:22.
+Both layouts show the same findings with the same IDs (FND-001 ...), numbered in risk order
+(risk, then severity, then host and port: CONVENTIONS.md §6).
 
-Structure (SPEC.md §7): executive summary -> findings -> appendix (scope, scans, glossary).
+Structure (SPEC.md §7): executive summary -> findings -> appendix (scope, scan configuration,
+tool versions, scans, glossary).
+
+Two modes:
+- "draft" (default, internal): always marked INTERNAL DRAFT; may contain unvalidated
+  High/Critical findings (SPEC.md §6) and re-redacted records, both counted in the banner.
+- "customer": refused (ReportRefused) while any included High/Critical finding needs validation,
+  or while any record fails the report's sanitizing check. Nothing is written when refused.
 
 Security:
-- Every value is HTML-escaped; scanner text was already redacted by the normalizer (SBD-44).
-- One self-contained file: no scripts, no external fonts, images or styles, and a
-  Content-Security-Policy that forbids them, so a report opened anywhere loads nothing.
-- Links only for http/https references, with rel="noopener noreferrer".
-- False positives and fixed findings are left out; unvalidated High/Critical findings make the
-  report a DRAFT (SPEC.md §6, step 4: validate before it reaches a customer).
-- Report files are written owner-only (0600) and never through a symlink.
+- Report boundary (SBD-44): every Finding, Asset, scan record and metadata value is checked again
+  with the normalizer's own sanitizer (cybrx/sanitize.py, same "m*****" password format) before it
+  is rendered; secrets that slipped into the database are redacted (draft) or block the report
+  (customer). Text is length-capped.
+- Every value is HTML-escaped. One self-contained file: no scripts, no external fonts, images or
+  styles, and a Content-Security-Policy plus no-referrer policy that forbid loading anything.
+- Links only for valid http/https URLs without credentials, secret query values or control
+  characters, max 500 characters, with rel="noopener noreferrer". Anything else is plain text.
+- Files are written atomically (temporary file + rename) in an owner-only directory that is
+  not a symlink and not writable by others; an existing file is replaced, never truncated in
+  place, so hard links and symlinks cannot redirect the write. Mode 0600.
+- Serving reports to customers (HTTP security headers, signed expiring links, SBD-43) belongs to
+  the portal (Phase 3); see docs/reviews/1.6-review-response.md.
 """
 
 from __future__ import annotations
 
 import argparse
+import ipaddress
+import json
 import os
 import re
+import secrets
+import stat
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
+from urllib.parse import parse_qsl, urlsplit
 
 from cybrx import config
 from cybrx import normalize as nz
-from cybrx.normalize import Asset, Finding
+from cybrx.normalize import Asset, Evidence, Finding, ServiceInfo
+from cybrx.runners.nuclei_runner import _TEMPLATE_ID_RE
+from cybrx.sanitize import clean, is_secret_key, redact_text, sanitize_url
 
 LAYOUTS = ("host", "vuln")
+MODES = ("draft", "customer")
 REPORTED_STATUSES = ("open", "verified", "accepted-risk")
 _RISK_ORDER = ("critical", "high", "medium", "low")
 _SEVERITY_ORDER = nz.SEVERITY_ORDER
 _CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+_NOT_RECORDED = "Not recorded (supplied by task 1.7)"
+MAX_LINK_CHARS = 500
+_BIG = 1_000_000            # "no cap" when checking whether redaction changes a value
+_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 
 _GLOSSARY = (
     ("Severity", "How serious the weakness is technically (from CVSS or the scanning tool)."),
@@ -53,36 +81,254 @@ _GLOSSARY = (
 )
 
 
+class ReportRefused(ValueError):
+    """A customer report cannot be produced. `problems` names the findings and fields, never values."""
+
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__("customer report refused: " + "; ".join(problems[:20])
+                         + (f"; … {len(problems) - 20} more" if len(problems) > 20 else ""))
+        self.problems = problems
+
+
 def e(value: object) -> str:
     """HTML-escape anything: e('<b>') -> '&lt;b&gt;'."""
     return escape("" if value is None else str(value), quote=True)
 
 
+# --- Report boundary (SBD-44) -----------------------------------------------------------------------------
+
+def _check(text: object, fn, problems: list[str], where: str) -> str:
+    """Run a sanitizer; record `where` (never the value) if it changed anything.
+
+    The normalizer's own length cap ends a text with "…"; that marker is set aside so a
+    correctly capped value is not reported as changed.
+    """
+    text = str(text)
+    core = text[:-1] if text.endswith("…") else text
+    out = fn(core)
+    if out != core:
+        problems.append(where)
+    return out + ("…" if core != text and out == core else "")
+
+
+def _cap(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _safe_finding(f: Finding) -> tuple[Finding, list[str]]:
+    """The finding re-checked field by field with the normalizer's sanitizer, plus what changed.
+
+    Example: Evidence detail "password=TOPSECRET" -> "password=T*****" and problem "evidence".
+    """
+    p: list[str] = []
+    one = lambda t: redact_text(t, _BIG)                                      # noqa: E731
+    multi = lambda t: redact_text(t, _BIG, multiline=True)                    # noqa: E731
+    url = lambda t: sanitize_url(t, _BIG)                                     # noqa: E731
+    try:
+        asset = str(ipaddress.ip_address(f.asset))
+    except ValueError:
+        asset, _ = "[invalid asset]", p.append("asset")
+    rule_id = f.rule_id if isinstance(f.rule_id, str) and _TEMPLATE_ID_RE.match(f.rule_id) else None
+    if rule_id is None:
+        rule_id, _ = "invalid-rule-id", p.append("rule_id")
+    for name, value, allowed in (("severity", f.severity, _SEVERITY_ORDER), ("risk", f.risk_rating, _RISK_ORDER),
+                                 ("category", f.category, nz.CATEGORIES), ("status", f.status, REPORTED_STATUSES
+                                                                            + ("fixed", "false-positive"))):
+        if value not in allowed:
+            p.append(name)
+    port = f.port if isinstance(f.port, int) and not isinstance(f.port, bool) and 1 <= f.port <= 65535 else None
+    if f.port is not None and port is None:
+        p.append("port")
+    cvss = f.cvss if isinstance(f.cvss, (int, float)) and not isinstance(f.cvss, bool) and 0 <= f.cvss <= 10 else None
+    if f.cvss is not None and cvss is None:
+        p.append("cvss")
+    cves = []
+    for c in f.cve:
+        if isinstance(c, str) and nz._CVE_RE.fullmatch(c):
+            cves.append(c)
+        else:
+            p.append("cve")
+    evidence = []
+    for ev in f.evidence:
+        when = ev.observed_at if isinstance(ev.observed_at, str) and _TIME_RE.fullmatch(ev.observed_at) else None
+        if when is None:
+            when, _ = "unknown time", p.append("evidence time")
+        evidence.append(Evidence(
+            _cap(_check(ev.detail, one, p, "evidence"), nz.MAX_DETAIL_CHARS),
+            _cap(_check(ev.matched_at, url, p, "evidence location"), nz.MAX_DETAIL_CHARS),
+            _cap(_check(ev.tool, lambda t: clean(t, _BIG), p, "evidence tool"), 20), when))
+    refs = tuple(_cap(_check(r, url, p, "reference"), nz.MAX_REFERENCE_CHARS) for r in f.references)
+    safe = replace(
+        f, asset=asset, rule_id=rule_id, port=port, cvss=cvss, cve=tuple(cves),
+        title=_cap(_check(f.title, one, p, "title"), nz.MAX_TITLE_CHARS),
+        description=_cap(_check(f.description, multi, p, "description"), nz.MAX_DESCRIPTION_CHARS),
+        remediation=_cap(_check(f.remediation, multi, p, "remediation"), nz.MAX_REMEDIATION_CHARS),
+        tool=_cap(_check(f.tool, lambda t: clean(t, _BIG), p, "tool"), 20),
+        protocol=f.protocol if f.protocol in ("tcp", "udp", "sctp") else None,
+        evidence=tuple(evidence), references=refs[:nz.MAX_REFERENCES],
+        first_seen=_cap(_check(f.first_seen, one, p, "first_seen"), 40),
+        last_seen=_cap(_check(f.last_seen, one, p, "last_seen"), 40),
+    )
+    return safe, sorted(set(p))
+
+
+def _safe_text(value: object, limit: int = 200) -> str:
+    return redact_text(value, limit)
+
+
+def _safe_asset(a: Asset) -> Asset | None:
+    try:
+        value = str(ipaddress.ip_address(a.value))
+    except ValueError:
+        return None
+    services = tuple(ServiceInfo(s.port, clean(s.protocol, 8), _safe_text(s.name, 64), _safe_text(s.product, 100),
+                                 _safe_text(s.version, 64))
+                     for s in a.services if isinstance(s.port, int) and 1 <= s.port <= 65535)
+    return Asset("ip", value, services)
+
+
+def _json_list(value: Any) -> list[str]:
+    try:
+        items = json.loads(value) if isinstance(value, str) else (value or [])
+    except ValueError:
+        return []
+    return [_safe_text(i, 100) for i in items if isinstance(i, (str, int))] if isinstance(items, list) else []
+
+
+def _safe_scan(s: dict) -> dict:
+    def t(key):
+        v = s.get(key)
+        return v if isinstance(v, str) and _TIME_RE.fullmatch(v) else None
+    return {"started_at": t("started_at"), "finished_at": t("finished_at"), "tools": _json_list(s.get("tools")),
+            "targets": _json_list(s.get("targets")),
+            "stopped_reason": _safe_text(s.get("stopped_reason"), 60) if s.get("stopped_reason") else None}
+
+
+# --- Metadata for the appendix (task 1.7 supplies it) -----------------------------------------------------
+
+DEPTHS = ("quick", "standard", "thorough")
+SPEEDS = ("gentle", "normal", "fast")
+
+
+@dataclass(frozen=True)
+class ReportMetadata:
+    """Scan facts for the appendix that the database does not hold yet. Task 1.7 must supply:
+
+    tool_versions   (("nmap", "7.99"), ("nuclei", "3.11.1"))
+    depth, speed    SPEC §7a profile, e.g. "standard", "normal"
+    scope_allow     authorised allow-list, e.g. ("192.168.56.0/24",)
+    scope_deny      authorised deny-list, e.g. ("192.168.56.1",)
+    scope_starts_at, scope_ends_at, authorised_at   UTC "2026-11-29T12:00:00Z"
+    authorised_by   who signed the authorisation, e.g. "A. Owner"
+    Every field is optional; a missing one is shown as "Not recorded".
+    """
+
+    tool_versions: tuple[tuple[str, str], ...] = ()
+    depth: str | None = None
+    speed: str | None = None
+    scope_allow: tuple[str, ...] = ()
+    scope_deny: tuple[str, ...] = ()
+    scope_starts_at: str | None = None
+    scope_ends_at: str | None = None
+    authorised_by: str | None = None
+    authorised_at: str | None = None
+    invalid: tuple[str, ...] = field(default=())     # names of fields that were given but rejected
+
+
+def metadata_from(data: dict | ReportMetadata | None) -> ReportMetadata:
+    """Validate metadata (a dict, e.g. from JSON). Invalid values are dropped and their field named."""
+    earlier: tuple[str, ...] = ()
+    if isinstance(data, ReportMetadata):             # re-check, keeping what was already rejected
+        earlier = data.invalid
+        data = {k: getattr(data, k) for k in ReportMetadata.__dataclass_fields__ if k != "invalid"}
+    if not isinstance(data, dict):
+        return ReportMetadata(invalid=("metadata",) if data is not None else ())
+    bad: list[str] = []
+    out: dict[str, Any] = {}
+
+    versions = []
+    for item in data.get("tool_versions") or ():
+        ok = isinstance(item, (list, tuple)) and len(item) == 2 and all(isinstance(x, str) for x in item)
+        if ok and re.fullmatch(r"[a-z0-9._-]{1,30}", item[0]) and re.fullmatch(r"v?[0-9][0-9A-Za-z.+-]{0,29}", item[1]):
+            versions.append((item[0], item[1]))
+        else:
+            bad.append("tool_versions")
+    out["tool_versions"] = tuple(versions)
+    for key, allowed in (("depth", DEPTHS), ("speed", SPEEDS)):
+        v = data.get(key)
+        if v is not None:
+            if v in allowed:
+                out[key] = v
+            else:
+                bad.append(key)
+    for key in ("scope_allow", "scope_deny"):
+        nets = []
+        for v in data.get(key) or ():
+            try:
+                nets.append(str(ipaddress.ip_network(v, strict=False)) if isinstance(v, str) else None)
+            except ValueError:
+                nets.append(None)
+            if nets[-1] is None:
+                nets.pop()
+                bad.append(key)
+        out[key] = tuple(nets)
+    for key in ("scope_starts_at", "scope_ends_at", "authorised_at"):
+        v = data.get(key)
+        if v is not None:
+            if isinstance(v, str) and _TIME_RE.fullmatch(v):
+                out[key] = v
+            else:
+                bad.append(key)
+    v = data.get("authorised_by")
+    if v is not None:
+        if isinstance(v, str) and 0 < len(v.strip()) <= 100 and redact_text(v, _BIG) == clean(v, _BIG):
+            out["authorised_by"] = clean(v, 100)
+        else:
+            bad.append("authorised_by")
+    return ReportMetadata(**out, invalid=tuple(sorted(set(bad) | set(earlier))))
+
+
+# --- Numbering ------------------------------------------------------------------------------------------
+
 @dataclass(frozen=True)
 class ReportFinding:
-    """A finding with its report ID. Example: ReportFinding("FND-001", finding)."""
+    """A finding with its place in the report. Example: ReportFinding(1, finding).id == "FND-001"."""
 
-    id: str
+    seq: int
     finding: Finding
 
+    @property
+    def id(self) -> str:
+        return f"FND-{self.seq:03d}"
 
-def _risk_key(f: Finding) -> tuple:
+
+def _ip_key(value: str) -> tuple:
+    try:
+        ip = ipaddress.ip_address(value)
+        return (ip.version, int(ip))
+    except ValueError:
+        return (9, 0)
+
+
+def _order_key(f: Finding) -> tuple:
+    """Risk, then severity (CONVENTIONS.md §6), then host (numeric), port, protocol, check."""
     return (_RISK_ORDER.index(f.risk_rating) if f.risk_rating in _RISK_ORDER else 9,
-            _SEVERITY_ORDER.index(f.severity) if f.severity in _SEVERITY_ORDER else 9)
+            _SEVERITY_ORDER.index(f.severity) if f.severity in _SEVERITY_ORDER else 9,
+            _ip_key(f.asset), f.asset, f.port or 0, f.protocol or "", f.rule_id)
 
 
 def number_findings(findings: Iterable[Finding], include_statuses: Iterable[str] = REPORTED_STATUSES
                     ) -> list[ReportFinding]:
-    """Keep reportable findings, sort them (risk, severity, host, port) and number them FND-001...."""
+    """Keep reportable findings, sort them and number them 1, 2, 3 ... (shown as FND-001 ...)."""
     wanted = set(include_statuses)
-    kept = nz.sort_findings(f for f in findings if f.status in wanted)
-    return [ReportFinding(f"FND-{i:03d}", f) for i, f in enumerate(kept, 1)]
+    kept = sorted((f for f in findings if f.status in wanted), key=_order_key)
+    return [ReportFinding(i, f) for i, f in enumerate(kept, 1)]
 
 
-# --- pieces -------------------------------------------------------------------------------------------
+# --- Pieces ---------------------------------------------------------------------------------------------
 
 def _badge(kind: str, value: str) -> str:
-    return f'<span class="badge {e(kind)}-{e(value)}">{e(value.replace("-", " ").title())}</span>'
+    return f'<span class="badge {e(kind)}-{e(value)}">{e(str(value).replace("-", " ").title())}</span>'
 
 
 def _location(f: Finding) -> str:
@@ -91,10 +337,33 @@ def _location(f: Finding) -> str:
     return f"{f.asset}{port}{proto}"
 
 
+def safe_link_url(url: str) -> str | None:
+    """The URL if it may be a clickable link, else None (it is then shown as plain text).
+
+    Allowed: http/https, a host name, a valid port, no user:password@, no secret-looking query
+    parameter, no control characters or spaces, at most 500 characters.
+    Examples: "https://nvd.nist.gov/vuln/detail/CVE-2011-2523" -> link;
+    "https://u:p@h/x", "https://h/?token=a*****", "javascript:alert(1)" -> None.
+    """
+    if not isinstance(url, str) or len(url) > MAX_LINK_CHARS or re.search(r"[\x00-\x20\x7f-\x9f\\\\]", url):
+        return None
+    try:
+        parts = urlsplit(url)
+        parts.port                                                      # raises ValueError if invalid
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+        return None
+    if any(is_secret_key(k) for k, _ in parse_qsl(parts.query, keep_blank_values=True)):
+        return None
+    return url
+
+
 def _link(url: str) -> str:
-    if re.match(r"^https?://", url, re.I):
-        return f'<a href="{e(url)}" rel="noopener noreferrer">{e(url)}</a>'
-    return e(url)
+    target = safe_link_url(url)
+    if target is None:
+        return f'<span class="ref">{e(url)}</span>'
+    return f'<a href="{e(target)}" rel="noopener noreferrer">{e(target)}</a>'
 
 
 def _proofs(f: Finding) -> str:
@@ -116,88 +385,61 @@ def _ratings(f: Finding) -> str:
             + " ".join(flags))
 
 
-def _finding_body(f: Finding) -> str:
-    """Description, proofs, fix and references of one finding (shared by both layouts)."""
-    parts = []
-    if f.cve:
-        parts.append(f"<p><strong>CVE:</strong> {e(', '.join(f.cve))}</p>")
-    if f.description:
-        parts.append(f'<p class="desc">{e(f.description)}</p>')
-    parts.append(_proofs(f))
-    if f.remediation:
-        parts.append(f'<p><strong>How to fix:</strong> <span class="desc">{e(f.remediation)}</span></p>')
-    if f.references:
-        items = "".join(f"<li>{_link(r)}</li>" for r in f.references)
-        parts.append(f"<details class=\"refs\"><summary>References ({len(f.references)})</summary><ul>{items}</ul>"
-                     f"</details>")
-    parts.append(f'<p class="meta">Category: {e(f.category)} · Check: <code>{e(f.rule_id)}</code> ({e(f.tool)}) · '
-                 f"First seen {e(f.first_seen)} · Last seen {e(f.last_seen)}</p>")
-    return "".join(parts)
+def _refs(refs: tuple[str, ...], expanded: bool) -> str:
+    if not refs:
+        return ""
+    items = "".join(f"<li>{_link(r)}</li>" for r in refs)
+    if expanded:                                       # print: no collapsed sections at all
+        return f'<div class="refs"><strong>References ({len(refs)})</strong><ul>{items}</ul></div>'
+    return f'<details class="refs"><summary>References ({len(refs)})</summary><ul>{items}</ul></details>'
 
 
-def _finding_block(rf: ReportFinding, open_: bool) -> str:
+def _details_parts(f: Finding, expanded: bool, *, cve=True, description=True, remediation=True, refs=True) -> str:
+    out = []
+    if cve and f.cve:
+        out.append(f"<p><strong>CVE:</strong> {e(', '.join(f.cve))}</p>")
+    if description and f.description:
+        out.append(f'<p class="desc">{e(f.description)}</p>')
+    if remediation and f.remediation:
+        out.append(f'<p><strong>How to fix:</strong> <span class="desc">{e(f.remediation)}</span></p>')
+    if refs:
+        out.append(_refs(f.references, expanded))
+    return "".join(out)
+
+
+def _finding_block(rf: ReportFinding, expanded: bool) -> str:
     f = rf.finding
-    return (f'<details class="finding risk-{e(f.risk_rating)}" id="{e(rf.id)}"{" open" if open_ else ""}>'
+    body = (_details_parts(f, expanded, remediation=False, refs=False) + _proofs(f)
+            + _details_parts(f, expanded, cve=False, description=False)
+            + f'<p class="meta">Category: {e(f.category)} · Check: <code>{e(f.rule_id)}</code> ({e(f.tool)}) · '
+              f"First seen {e(f.first_seen)} · Last seen {e(f.last_seen)}</p>")
+    return (f'<details class="finding risk-{e(f.risk_rating)}" id="{e(rf.id)}"{" open" if expanded else ""}>'
             f'<summary><span class="fid">{e(rf.id)}</span> <span class="title">{e(f.title)}</span> '
             f'<span class="where">{e(_location(f))}</span><br><span class="ratings">{_ratings(f)}</span></summary>'
-            f'<div class="body">{_finding_body(f)}</div></details>')
+            f'<div class="body">{body}</div></details>')
 
 
-# --- layouts ------------------------------------------------------------------------------------------
+# --- Layouts ------------------------------------------------------------------------------------------
 
 def _by_host(numbered: list[ReportFinding], assets: list[Asset], expanded: bool) -> str:
     hosts: dict[str, list[ReportFinding]] = {}
     for rf in numbered:
         hosts.setdefault(rf.finding.asset, []).append(rf)
     services = {a.value: a.services for a in assets}
-    order = sorted(hosts, key=lambda h: (min(_risk_key(rf.finding) for rf in hosts[h]), h))
+    with_findings = sorted(hosts, key=lambda h: min(rf.seq for rf in hosts[h]))
+    clean_hosts = sorted((h for h in services if h not in hosts), key=lambda h: (_ip_key(h), h))
     out = []
-    for host in order:
-        items = hosts[host]
-        counts = _counts(rf.finding for rf in items)
+    for host in with_findings + clean_hosts:
+        items = hosts.get(host, [])
         svc = services.get(host, ())
         svc_line = (f'<p class="meta">{len(svc)} open port(s): '
                     + e(", ".join(f"{s.port}/{s.protocol} {s.name}".strip() for s in svc)) + "</p>") if svc else ""
-        out.append(f'<section class="host"><h3>{e(host)}</h3><p>{len(items)} finding(s): {_count_badges(counts)}</p>'
-                   f'{svc_line}{"".join(_finding_block(rf, expanded) for rf in items)}</section>')
-    return "".join(out) or "<p>No findings.</p>"
-
-
-def _by_vulnerability(numbered: list[ReportFinding], expanded: bool) -> str:
-    vulns: dict[tuple[str, str], list[ReportFinding]] = {}
-    for rf in numbered:
-        vulns.setdefault((rf.finding.tool, rf.finding.rule_id), []).append(rf)
-    # Same order as the IDs: a vulnerability sits where its first (riskiest) finding sits.
-    order = sorted(vulns, key=lambda k: min(rf.id for rf in vulns[k]))
-    out = []
-    for key in order:
-        items = vulns[key]
-        worst = min((rf.finding for rf in items), key=_risk_key)
-        where = "".join(
-            f'<div class="instance" id="{e(rf.id)}"><h4><span class="fid">{e(rf.id)}</span> '
-            f'{e(_location(rf.finding))} <span class="ratings">{_ratings(rf.finding)}</span></h4>'
-            f"{_proofs(rf.finding)}"
-            f'<p class="meta">First seen {e(rf.finding.first_seen)} · Last seen {e(rf.finding.last_seen)}</p></div>'
-            for rf in items)
-        shared = []
-        if worst.cve:
-            shared.append(f"<p><strong>CVE:</strong> {e(', '.join(worst.cve))}</p>")
-        if worst.description:
-            shared.append(f'<p class="desc">{e(worst.description)}</p>')
-        if worst.remediation:
-            shared.append(f'<p><strong>How to fix:</strong> <span class="desc">{e(worst.remediation)}</span></p>')
-        if worst.references:
-            shared.append('<details class="refs"><summary>References</summary><ul>'
-                          + "".join(f"<li>{_link(r)}</li>" for r in worst.references) + "</ul></details>")
-        hosts = len({rf.finding.asset for rf in items})
-        heading = _group_title([rf.finding.title for rf in items]) or worst.rule_id
-        out.append(
-            f'<details class="finding risk-{e(worst.risk_rating)}"{" open" if expanded else ""}>'
-            f'<summary><span class="title">{e(heading)}</span> '
-            f'<span class="where">{len(items)} location(s) on {hosts} host(s)</span><br>'
-            f'<span class="ratings">{_badge("risk", worst.risk_rating)} highest risk · '
-            f'{_badge("sev", worst.severity)} severity · <code>{e(worst.rule_id)}</code></span></summary>'
-            f'<div class="body">{"".join(shared)}<h4 class="sub">Affected locations</h4>{where}</div></details>')
+        if items:
+            head = f"<p>{len(items)} finding(s): {_count_badges(_counts(rf.finding for rf in items))}</p>"
+        else:
+            head = '<p class="clean">No reportable findings on this host in this report.</p>'
+        out.append(f'<section class="host"><h3>{e(host)}</h3>{head}{svc_line}'
+                   f'{"".join(_finding_block(rf, expanded) for rf in items)}</section>')
     return "".join(out) or "<p>No findings.</p>"
 
 
@@ -216,7 +458,44 @@ def _group_title(titles: list[str]) -> str:
     return prefix.rstrip(" -(:·")
 
 
-# --- summary and appendix -------------------------------------------------------------------------------
+def _by_vulnerability(numbered: list[ReportFinding], expanded: bool) -> str:
+    vulns: dict[tuple[str, str], list[ReportFinding]] = {}
+    for rf in numbered:
+        vulns.setdefault((rf.finding.tool, rf.finding.rule_id), []).append(rf)
+    # Same order as the IDs (numeric): a vulnerability sits where its riskiest finding sits.
+    order = sorted(vulns, key=lambda k: min(rf.seq for rf in vulns[k]))
+    out = []
+    for key in order:
+        items = vulns[key]
+        fs = [rf.finding for rf in items]
+        worst = fs[0]                                        # items are in seq order
+        same = {name: len({getattr(f, name) for f in fs}) == 1
+                for name in ("cve", "description", "remediation", "references", "title")}
+        heading = _group_title([f.title for f in fs]) or worst.rule_id
+        shared = _details_parts(worst, expanded, cve=same["cve"], description=same["description"],
+                                remediation=same["remediation"], refs=same["references"])
+        instances = []
+        for rf in items:
+            f = rf.finding
+            title = "" if same["title"] else f'<p class="ititle">{e(f.title)}</p>'
+            specific = _details_parts(f, expanded, cve=not same["cve"], description=not same["description"],
+                                      remediation=not same["remediation"], refs=not same["references"])
+            instances.append(
+                f'<div class="instance" id="{e(rf.id)}"><h4><span class="fid">{e(rf.id)}</span> '
+                f'{e(_location(f))} <span class="ratings">{_ratings(f)}</span></h4>{title}{specific}{_proofs(f)}'
+                f'<p class="meta">First seen {e(f.first_seen)} · Last seen {e(f.last_seen)}</p></div>')
+        hosts = len({f.asset for f in fs})
+        out.append(
+            f'<details class="finding risk-{e(worst.risk_rating)}"{" open" if expanded else ""}>'
+            f'<summary><span class="title">{e(heading)}</span> '
+            f'<span class="where">{len(items)} location(s) on {hosts} host(s)</span><br>'
+            f'<span class="ratings">{_badge("risk", worst.risk_rating)} highest risk · '
+            f'{_badge("sev", worst.severity)} severity · <code>{e(worst.rule_id)}</code></span></summary>'
+            f'<div class="body">{shared}<h4 class="sub">Affected locations</h4>{"".join(instances)}</div></details>')
+    return "".join(out) or "<p>No findings.</p>"
+
+
+# --- Summary and appendix -------------------------------------------------------------------------------
 
 def _counts(findings: Iterable[Finding]) -> dict[str, int]:
     counts = {r: 0 for r in _RISK_ORDER}
@@ -230,10 +509,11 @@ def _count_badges(counts: dict[str, int]) -> str:
     return " ".join(f'{_badge("risk", r)} {n}' for r, n in counts.items() if n)
 
 
-def _summary(numbered: list[ReportFinding], scans: list[dict], targets: list[str]) -> str:
+def _summary(numbered: list[ReportFinding], scans: list[dict], assets: list[Asset], meta: ReportMetadata) -> str:
     findings = [rf.finding for rf in numbered]
     counts = _counts(findings)
-    hosts = len({f.asset for f in findings})
+    affected = {f.asset for f in findings}
+    scanned = {a.value for a in assets} | affected
     tiles = "".join(f'<div class="tile risk-{r}"><div class="n">{n}</div><div>{r.title()}</div></div>'
                     for r, n in counts.items())
     top = "".join(
@@ -246,42 +526,57 @@ def _summary(numbered: list[ReportFinding], scans: list[dict], targets: list[str
         if len(fixes) == 5:
             break
     recs = "".join(f'<li class="desc">{e(x)}</li>' for x in fixes)
-    period = ""
-    if scans:
-        start = min(s["started_at"] for s in scans)
-        end = max((s["finished_at"] or s["started_at"]) for s in scans)
-        period = f"<p><strong>Scan period:</strong> {e(start)} to {e(end)} ({len(scans)} scan(s))</p>"
+    targets = sorted({t for s in scans for t in s["targets"]})
+    allow = ", ".join(meta.scope_allow) or _NOT_RECORDED
+    starts = [s["started_at"] for s in scans if s["started_at"]]
+    ends = [s["finished_at"] or s["started_at"] for s in scans if s["finished_at"] or s["started_at"]]
+    period = (f"<p><strong>Scan period:</strong> {e(min(starts))} to {e(max(ends))} ({len(scans)} scan(s))</p>"
+              if starts and ends else "")
     return (f'<section><h2>Executive summary</h2>'
-            f'<p><strong>Scope:</strong> {e(", ".join(targets) or "not recorded")}</p>{period}'
-            f"<p>{len(findings)} finding(s) on {hosts} host(s), by risk:</p><div class=\"tiles\">{tiles}</div>"
+            f'<p><strong>Authorised scope:</strong> {e(allow)}</p>'
+            f'<p><strong>Scanned targets:</strong> {e(", ".join(targets) or "not recorded")}</p>{period}'
+            f"<p>{len(findings)} finding(s) on {len(affected)} of {len(scanned)} host(s) scanned, by risk:</p>"
+            f'<div class="tiles">{tiles}</div>'
             + (f"<h3>Top risks</h3><ol>{top}</ol>" if top else "")
             + (f"<h3>Key recommendations</h3><ul>{recs}</ul>" if recs else "")
             + "</section>")
 
 
-def _appendix(scans: list[dict], numbered: list[ReportFinding], layout: str) -> str:
+def _kv(rows: list[tuple[str, str]]) -> str:
+    return "<table class=\"kv\"><tbody>" + "".join(
+        f"<tr><th>{e(k)}</th><td>{e(v)}</td></tr>" for k, v in rows) + "</tbody></table>"
+
+
+def _appendix(scans: list[dict], meta: ReportMetadata, layout: str, mode: str) -> str:
+    scope = _kv([
+        ("Allow-list", ", ".join(meta.scope_allow) or _NOT_RECORDED),
+        ("Deny-list", ", ".join(meta.scope_deny) or _NOT_RECORDED),
+        ("Valid from", meta.scope_starts_at or _NOT_RECORDED),
+        ("Valid until", meta.scope_ends_at or _NOT_RECORDED),
+        ("Authorised by", meta.authorised_by or _NOT_RECORDED),
+        ("Authorised at", meta.authorised_at or _NOT_RECORDED),
+    ])
+    config_rows = _kv([
+        ("Scan depth", meta.depth.title() if meta.depth else _NOT_RECORDED),
+        ("Scan speed", meta.speed.title() if meta.speed else _NOT_RECORDED),
+        ("Tool versions", ", ".join(f"{t} {v}" for t, v in meta.tool_versions) or _NOT_RECORDED),
+        ("Report", f"{'by host' if layout == 'host' else 'by vulnerability'}, "
+                   f"{'customer report' if mode == 'customer' else 'internal draft'}; includes "
+                   + ", ".join(s.replace("-", " ") for s in REPORTED_STATUSES)
+                   + " findings (false positives and fixed findings are left out)"),
+    ])
+    invalid = (f'<p class="meta">Metadata given but rejected as invalid: {e(", ".join(meta.invalid))}.</p>'
+               if meta.invalid else "")
     rows = "".join(
-        f"<tr><td>{e(s['started_at'])}</td><td>{e(s.get('finished_at') or '-')}</td>"
-        f"<td>{e(', '.join(_json_list(s.get('tools'))))}</td><td>{e(', '.join(_json_list(s.get('targets'))))}</td>"
-        f"<td>{e(s.get('stopped_reason') or 'completed')}</td></tr>" for s in scans)
+        f"<tr><td>{e(s['started_at'] or 'unknown')}</td><td>{e(s['finished_at'] or '-')}</td>"
+        f"<td>{e(', '.join(s['tools']))}</td><td>{e(', '.join(s['targets']))}</td>"
+        f"<td>{e(s['stopped_reason'] or 'completed')}</td></tr>" for s in scans)
     scans_table = (f"<table><thead><tr><th>Started</th><th>Finished</th><th>Tools</th><th>Targets</th><th>Result</th>"
                    f"</tr></thead><tbody>{rows}</tbody></table>") if rows else "<p>No scan records.</p>"
     glossary = "".join(f"<dt>{e(t)}</dt><dd>{e(d)}</dd>" for t, d in _GLOSSARY)
-    statuses = ", ".join(s.replace("-", " ") for s in REPORTED_STATUSES)
-    return (f"<section><h2>Appendix</h2><h3>Scans</h3>{scans_table}"
-            f"<p class=\"meta\">Tool versions and scan profile are recorded from task 1.7 on. "
-            f"Layout: {'by host' if layout == 'host' else 'by vulnerability'}. "
-            f"Included statuses: {e(statuses)} (false positives and fixed findings are left out).</p>"
+    return (f"<section><h2>Appendix</h2><h3>Scope as authorised</h3>{scope}"
+            f"<h3>Scan configuration</h3>{config_rows}{invalid}<h3>Scans</h3>{scans_table}"
             f"<h3>Glossary</h3><dl>{glossary}</dl></section>")
-
-
-def _json_list(value) -> list[str]:
-    import json
-    try:
-        items = json.loads(value) if isinstance(value, str) else (value or [])
-    except ValueError:
-        return []
-    return [str(i) for i in items] if isinstance(items, list) else []
 
 
 _STYLE = """
@@ -305,68 +600,147 @@ details.finding.risk-critical{border-left-color:#7a1f1f}details.finding.risk-hig
 details.finding.risk-medium{border-left-color:#b7791f}details.finding.risk-low{border-left-color:#2f6f9f}
 details.finding>summary{cursor:pointer;padding:8px 12px;list-style-position:outside}
 .fid{font-weight:700;color:#57606a}.title{font-weight:600}.where{color:#57606a;margin-left:6px}
-.ratings{font-size:12px}.body{padding:0 14px 12px}.desc{white-space:pre-line}
+.ratings{font-size:12px}.body{padding:0 14px 12px}.desc{white-space:pre-line}.ititle{font-weight:600;margin:4px 0}
 table{border-collapse:collapse;width:100%;margin:6px 0;font-size:13px}
 th,td{border:1px solid #d0d7de;padding:4px 8px;text-align:left;vertical-align:top;word-break:break-word}
-th{background:#f6f8fa}.instance{border-top:1px dashed #d0d7de;padding-top:4px}
-section.host{margin-bottom:24px}dt{font-weight:600}dd{margin:0 0 8px 0}
-@media print{body{padding:0}details>summary{list-style:none}.tile{color:#000;border:1px solid #000}}
+th{background:#f6f8fa}table.kv th{width:180px}.instance{border-top:1px dashed #d0d7de;padding-top:4px}
+section.host{margin-bottom:24px}.clean{color:#1a7f37}dt{font-weight:600}dd{margin:0 0 8px 0}.ref{word-break:break-all}
+@media print{body{padding:0;max-width:none}details>summary{list-style:none}details.finding{break-inside:avoid-page}
+.tile{color:#000;border:1px solid #000}}
 """
 
 
-def render_report(findings: Iterable[Finding], *, layout: str = "host", assets: Iterable[Asset] = (),
-                  scans: Iterable[dict] = (), group_label: str = "", generated_at: datetime | None = None,
-                  expanded: bool = False, include_statuses: Iterable[str] = REPORTED_STATUSES) -> str:
-    """The full HTML report as a string.
+def render_report(findings: Iterable[Finding], *, layout: str = "host", mode: str = "draft",
+                  assets: Iterable[Asset] = (), scans: Iterable[dict] = (),
+                  metadata: dict | ReportMetadata | None = None, group_label: str = "",
+                  generated_at: datetime | None = None, expanded: bool = False,
+                  include_statuses: Iterable[str] = REPORTED_STATUSES) -> str:
+    """The full HTML report.
 
-    expanded=True prints every finding opened (for PDF/printing, where nothing can be clicked).
+    mode="customer" raises ReportRefused (nothing rendered) while any included High/Critical
+    finding needs validation or any record fails the sanitizing check; the layout does not matter.
+    expanded=True is the print/PDF mode: every finding, proof, fix and reference is open, with no
+    collapsible element left, so nothing depends on clicking.
     """
     if layout not in LAYOUTS:
         raise ValueError(f"layout must be one of {LAYOUTS}")
-    numbered = number_findings(findings, include_statuses)
-    scans = list(scans)
-    targets = sorted({t for s in scans for t in _json_list(s.get("targets"))})
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}")
+    wanted = set(include_statuses)
+    if mode == "customer" and not wanted <= set(REPORTED_STATUSES):
+        raise ValueError("a customer report never includes false positives or fixed findings")
+
+    numbered: list[ReportFinding] = []
+    problems: list[str] = []
+    for rf in number_findings(findings, wanted):
+        safe, issues = _safe_finding(rf.finding)
+        numbered.append(ReportFinding(rf.seq, safe))
+        problems.extend(f"{rf.id} {i}" for i in issues)
+    unvalidated = [rf for rf in numbered
+                   if rf.finding.needs_validation and rf.finding.severity in ("critical", "high")]
+    if mode == "customer":
+        refusal = [f"{rf.id} needs validation" for rf in unvalidated] + problems
+        if refusal:
+            raise ReportRefused(refusal)
+
+    safe_assets = [a for a in (_safe_asset(a) for a in assets) if a is not None]
+    safe_scans = [_safe_scan(s) for s in scans if isinstance(s, dict)]
+    meta = metadata_from(metadata)
+    label = _safe_text(group_label, 200)
     when = nz._fmt(generated_at or datetime.now(timezone.utc))
-    unvalidated = sum(1 for rf in numbered
-                      if rf.finding.needs_validation and rf.finding.severity in ("critical", "high"))
-    draft = (f'<div class="draft"><strong>DRAFT:</strong> {unvalidated} High/Critical finding(s) are not yet '
-             f"validated. Validate them before this report is given to a customer (SPEC §6).</div>"
-             if unvalidated else "")
-    body = (_by_host(numbered, list(assets), expanded) if layout == "host"
+
+    banner = ""
+    if mode == "draft":
+        notes = []
+        if unvalidated:
+            notes.append(f"{len(unvalidated)} High/Critical finding(s) are not yet validated (SPEC §6)")
+        if problems:
+            notes.append(f"{len(problems)} stored value(s) failed the sanitizing check and were redacted here")
+        banner = ('<div class="draft"><strong>INTERNAL DRAFT — not for customer delivery.</strong> '
+                  + e("; ".join(notes) + "." if notes else "Produce the customer report with --final.") + "</div>")
+
+    body = (_by_host(numbered, safe_assets, expanded) if layout == "host"
             else _by_vulnerability(numbered, expanded))
     view = "by host" if layout == "host" else "by vulnerability"
     title = f"{config.BRAND_NAME} Vulnerability Report"
+    kind = "Customer report" if mode == "customer" else "Internal draft"
     return (
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
         f'<meta http-equiv="Content-Security-Policy" content="{_CSP}">'
         '<meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1">'
-        f"<title>{e(title)}{' — ' + e(group_label) if group_label else ''}</title><style>{_STYLE}</style></head><body>"
-        f"<header><h1>{e(title)}</h1><p class=\"meta\">{e(group_label)} · Findings {e(view)} · Generated {e(when)}"
-        f"</p></header>{draft}{_summary(numbered, scans, targets)}"
-        f"<section><h2>Findings ({e(view)})</h2>{body}</section>{_appendix(scans, numbered, layout)}"
+        f"<title>{e(title)}{' — ' + e(label) if label else ''}</title><style>{_STYLE}</style></head><body>"
+        f"<header><h1>{e(title)}</h1><p class=\"meta\">{e(label)} · {e(kind)} · Findings {e(view)} · "
+        f"Generated {e(when)}</p></header>{banner}{_summary(numbered, safe_scans, safe_assets, meta)}"
+        f"<section><h2>Findings ({e(view)})</h2>{body}</section>{_appendix(safe_scans, meta, layout, mode)}"
         "</body></html>\n"
     )
 
 
+# --- Writing --------------------------------------------------------------------------------------------
+
+def _trusted_dir(path: Path) -> int:
+    """Open the output directory safely and return its descriptor.
+
+    Refused: ".." in the path, any symlink in the directory path, a directory owned by someone
+    else or writable by group/others. A missing directory is created owner-only (0700).
+    """
+    if ".." in path.parts:
+        raise ValueError(f"{path}: '..' is not allowed in the output path")
+    directory = path.parent.absolute()
+    if not directory.exists():
+        directory.mkdir(mode=0o700, parents=True)
+    if os.path.realpath(directory) != os.path.normpath(directory):
+        raise ValueError(f"{directory}: the output folder path contains a symlink")
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    st = os.fstat(fd)
+    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+        os.close(fd)
+        raise ValueError(f"{directory}: output folder must be yours and not writable by others (chmod 700)")
+    return fd
+
+
 def write_report(path: str | Path, html: str) -> Path:
-    """Write a report owner-only (0600); refuse symlinks. Replaces an existing report file."""
+    """Write a report atomically, owner-only (0600).
+
+    The text goes to a new temporary file in the same trusted folder, is flushed to disk, and is then
+    renamed over the target. An existing report is replaced, never truncated in place, so a hard link
+    or symlink at the target cannot redirect the write. On any failure the temporary file is removed
+    and an existing report is left untouched.
+    """
     path = Path(path)
-    if path.is_symlink():
-        raise ValueError(f"{path}: refusing to write through a symlink")
-    if not path.parent.exists():
-        path.parent.mkdir(mode=0o700, parents=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(html)
+    dir_fd = _trusted_dir(path)
+    name = path.name
+    tmp = f".{name}.{secrets.token_hex(8)}.tmp"
+    try:
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{path}: target exists and is not a regular file")
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(html)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
     return path
 
 
 def main(argv: list[str] | None = None) -> int:
     """Lab: build a report from the findings database.
 
-    python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout host --out scans/report-host.html
+    python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout host --out scans/reports/host.html
+    Internal draft by default; --final produces the customer report (refused while findings need validation).
     """
     from cybrx.store import Group, Store
 
@@ -375,23 +749,32 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--customer", default="lab")
     ap.add_argument("--group", required=True)
     ap.add_argument("--layout", choices=LAYOUTS, default="host")
-    ap.add_argument("--expanded", action="store_true", help="open every finding (for printing)")
+    ap.add_argument("--final", action="store_true", help="customer report: refused while High/Critical need validation")
+    ap.add_argument("--print", dest="expanded", action="store_true",
+                    help="print/PDF mode: every finding, proof and reference open")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
     try:
-        if not Path(args.db).exists():
+        if not Path(args.db).is_file():
             raise ValueError(f"{args.db}: no such database")
         group = Group(args.customer, args.group)
         with Store(args.db) as db:
-            html = render_report(db.findings(group), layout=args.layout, assets=db.assets(group),
-                                 scans=db.scans(group), group_label=f"{group.customer} / {group.name}",
-                                 expanded=args.expanded)
-            count = len(number_findings(db.findings(group)))
+            findings = db.findings(group)
+            html = render_report(findings, layout=args.layout, mode="customer" if args.final else "draft",
+                                 assets=db.assets(group), scans=db.scans(group),
+                                 group_label=f"{group.customer} / {group.name}", expanded=args.expanded)
         path = write_report(args.out, html)
+    except ReportRefused as exc:
+        print(f"REFUSED: {clean(exc, 2000)}", file=sys.stderr)
+        print("Validate these findings (status 'verified' or 'false-positive') or build an internal draft "
+              "without --final.", file=sys.stderr)
+        return 3
     except (ValueError, KeyError, OSError) as exc:
-        print(f"ERROR: {nz.clean(exc, 300)}", file=sys.stderr)
+        print(f"ERROR: {clean(exc, 300)}", file=sys.stderr)
         return 2
-    print(f"report written: {path} ({count} finding(s), layout {args.layout})")
+    count = len(number_findings(findings))
+    print(f"report written: {path} ({count} finding(s), layout {args.layout}, "
+          f"{'customer report' if args.final else 'internal draft'})")
     return 0
 
 
