@@ -32,6 +32,7 @@ cybrx/
 │   │   ├── common.py         shared target selection, process supervision, --save-raw
 │   │   ├── nmap_runner.py
 │   │   └── nuclei_runner.py
+│   ├── sanitize.py           redaction / allow-list boundary for scanner text (SBD-44)
 │   ├── normalize.py          tool output → Finding (one per host+port+check, many proofs)
 │   ├── risk.py               likelihood × impact → risk_rating
 │   ├── store.py              SQLite, de-duplication
