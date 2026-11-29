@@ -63,3 +63,13 @@ python -m cybrx.store --db scans/cybrx.db --group metasploitable scans/nmap-1.js
 ```
 Run it again after a new scan: existing findings are **updated** (`last_seen` moves on), never duplicated.
 *Example:* first import "24 new, 0 updated"; after a re-scan "0 new, 24 updated" (plus any genuinely new findings).
+
+## Report (task 1.6)
+
+Build the HTML report from the database, in either layout (files are owner-only):
+```
+python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout host --out scans/report-host.html
+python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout vuln --out scans/report-vuln.html
+```
+Add `--expanded` to open every finding (for printing). The report says DRAFT while High/Critical findings are
+unvalidated (SPEC §6).
