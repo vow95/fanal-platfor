@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import parse_qsl, urlsplit
 
-from cybrx import config
+from cybrx import config, risk
 from cybrx import normalize as nz
 from cybrx.normalize import Asset, Evidence, Finding, ServiceInfo
 from cybrx.runners.nuclei_runner import _TEMPLATE_ID_RE
@@ -108,7 +108,9 @@ def _check(text: object, fn, problems: list[str], where: str) -> str:
     The normalizer's own length cap ends a text with "…"; that marker is set aside so a
     correctly capped value is not reported as changed.
     """
-    text = str(text)
+    if not isinstance(text, str):
+        problems.append(where)                       # wrong type: dropped, never str()-converted
+        return ""
     core = text[:-1] if text.endswith("…") else text
     out = fn(core)
     if out != core:
@@ -131,10 +133,36 @@ def _cap(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _safe_finding(f: Finding) -> tuple[Finding, list[str]]:
-    """The finding re-checked field by field with the normalizer's sanitizer, plus what changed.
+_LEVELS = ("low", "medium", "high")
 
-    Example: Evidence detail "password=TOPSECRET" -> "password=T*****" and problem "evidence".
+
+def _seq(value: Any, limit: int, problems: list[str], where: str) -> list:
+    """A tuple/list of at most `limit` items. None or any other type -> [] and a problem."""
+    if not isinstance(value, (tuple, list)):
+        problems.append(where)
+        return []
+    if len(value) > limit:
+        problems.append(f"{where} count")
+        return list(value[:limit])
+    return list(value)
+
+
+def _time(value: Any, problems: list[str], where: str) -> str:
+    if isinstance(value, str) and _TIME_RE.fullmatch(value):
+        return value
+    problems.append(where)
+    return "unknown time"
+
+
+def _safe_finding(f: Finding) -> tuple[Finding, list[str]]:
+    """The finding re-checked field by field, plus the names of fields that failed (never values).
+
+    - text: the normalizer's own sanitizer ("password=TOPSECRET" -> "password=T*****", problem "evidence");
+    - enums, ports, CVSS, CVEs, times, tool names, protocol: strict allow-lists / formats;
+    - collections (cve, evidence, references): must be tuples/lists of the right members, bounded;
+    - risk_rating must equal risk.risk_rating(likelihood, business_impact) (CONVENTIONS §6);
+    - a verified or false-positive finding must not still say needs_validation (SPEC §6).
+    A failed field is replaced by a safe value (draft) — the caller refuses a customer report.
     """
     p: list[str] = []
     one = lambda t: redact_text(t, _BIG)                                      # noqa: E731
@@ -142,47 +170,76 @@ def _safe_finding(f: Finding) -> tuple[Finding, list[str]]:
     url = lambda t: sanitize_url(t, _BIG)                                     # noqa: E731
     try:
         asset = str(ipaddress.ip_address(f.asset))
-    except ValueError:
+    except (TypeError, ValueError):
         asset, _ = "[invalid asset]", p.append("asset")
     rule_id = f.rule_id if isinstance(f.rule_id, str) and _TEMPLATE_ID_RE.match(f.rule_id) else None
     if rule_id is None:
         rule_id, _ = "invalid-rule-id", p.append("rule_id")
-    for name, value, allowed in (("severity", f.severity, _SEVERITY_ORDER), ("risk", f.risk_rating, _RISK_ORDER),
-                                 ("category", f.category, nz.CATEGORIES), ("status", f.status, ALL_STATUSES)):
-        if value not in allowed:
-            p.append(name)
+    severity = f.severity if f.severity in _SEVERITY_ORDER else None
+    if severity is None:
+        severity, _ = "high", p.append("severity")             # fail safe: unknown is treated as High
+    category = f.category if f.category in nz.CATEGORIES else None
+    if category is None:
+        category, _ = "other", p.append("category")
+    if f.status not in ALL_STATUSES:
+        p.append("status")
+    likelihood = f.likelihood if f.likelihood in _LEVELS else None
+    impact = f.business_impact if f.business_impact in _LEVELS else None
+    if likelihood is None:
+        p.append("likelihood")
+    if impact is None:
+        p.append("business_impact")
+    if likelihood and impact:
+        risk_rating = risk.risk_rating(likelihood, impact)
+        if f.risk_rating != risk_rating:
+            p.append("risk_rating")                            # stored value disagrees with the matrix
+    else:
+        risk_rating = f.risk_rating if f.risk_rating in _RISK_ORDER else "high"
+        if f.risk_rating not in _RISK_ORDER:
+            p.append("risk_rating")
+    if not isinstance(f.needs_validation, bool):
+        p.append("needs_validation")
+    needs_validation = f.needs_validation if isinstance(f.needs_validation, bool) else True
+    if needs_validation and f.status in ("verified", "false-positive"):
+        p.append("verification state")                         # contradictory: verified but needs validation
     port = f.port if isinstance(f.port, int) and not isinstance(f.port, bool) and 1 <= f.port <= 65535 else None
     if f.port is not None and port is None:
         p.append("port")
+    protocol = f.protocol if f.protocol in ("tcp", "udp", "sctp") else None
+    if f.protocol is not None and protocol is None:
+        p.append("protocol")
     cvss = f.cvss if isinstance(f.cvss, (int, float)) and not isinstance(f.cvss, bool) and 0 <= f.cvss <= 10 else None
     if f.cvss is not None and cvss is None:
         p.append("cvss")
     cves = []
-    for c in f.cve:
+    for c in _seq(f.cve, nz.MAX_CVES, p, "cve"):
         if isinstance(c, str) and nz._CVE_RE.fullmatch(c):
             cves.append(c)
         else:
             p.append("cve")
     evidence = []
-    for ev in f.evidence:
-        when = ev.observed_at if isinstance(ev.observed_at, str) and _TIME_RE.fullmatch(ev.observed_at) else None
-        if when is None:
-            when, _ = "unknown time", p.append("evidence time")
+    for ev in _seq(f.evidence, nz.MAX_EVIDENCE_ITEMS, p, "evidence"):
+        if not isinstance(ev, Evidence):
+            p.append("evidence")
+            continue
         evidence.append(Evidence(
             _cap(_check(ev.detail, one, p, "evidence"), nz.MAX_DETAIL_CHARS),
             _cap(_check(ev.matched_at, url, p, "evidence location"), nz.MAX_DETAIL_CHARS),
-            _tool(ev.tool, p, "evidence tool"), when))
-    refs = tuple(_cap(_check(r, url, p, "reference"), nz.MAX_REFERENCE_CHARS) for r in f.references)
+            _tool(ev.tool, p, "evidence tool"), _time(ev.observed_at, p, "evidence time")))
+    if not evidence:
+        p.append("evidence missing")                           # every finding needs at least one proof
+    refs = [_cap(_check(r, url, p, "reference"), nz.MAX_REFERENCE_CHARS)
+            for r in _seq(f.references, nz.MAX_REFERENCES, p, "references")]
     safe = replace(
-        f, asset=asset, rule_id=rule_id, port=port, cvss=cvss, cve=tuple(cves),
+        f, asset=asset, rule_id=rule_id, severity=severity, category=category, likelihood=likelihood or "high",
+        business_impact=impact or "high", risk_rating=risk_rating, needs_validation=needs_validation,
+        port=port, protocol=protocol, cvss=cvss, cve=tuple(cves),
         title=_cap(_check(f.title, one, p, "title"), nz.MAX_TITLE_CHARS),
         description=_cap(_check(f.description, multi, p, "description"), nz.MAX_DESCRIPTION_CHARS),
         remediation=_cap(_check(f.remediation, multi, p, "remediation"), nz.MAX_REMEDIATION_CHARS),
         tool=_tool(f.tool, p, "tool"),
-        protocol=f.protocol if f.protocol in ("tcp", "udp", "sctp") else None,
-        evidence=tuple(evidence), references=refs[:nz.MAX_REFERENCES],
-        first_seen=_cap(_check(f.first_seen, one, p, "first_seen"), 40),
-        last_seen=_cap(_check(f.last_seen, one, p, "last_seen"), 40),
+        evidence=tuple(evidence), references=tuple(r for r in refs if r),
+        first_seen=_time(f.first_seen, p, "first_seen"), last_seen=_time(f.last_seen, p, "last_seen"),
     )
     return safe, sorted(set(p))
 
@@ -200,7 +257,10 @@ def _safe_asset(a: Asset, problems: list[str]) -> Asset | None:
         problems.append("asset address")
         return None
     services = []
-    for s in a.services:
+    if not isinstance(a.services, (tuple, list)):
+        problems.append(f"{value} services")
+    for s in _records(a.services if isinstance(a.services, (tuple, list)) else None, ServiceInfo, problems,
+                      f"{value} service record"):
         if not (isinstance(s.port, int) and not isinstance(s.port, bool) and 1 <= s.port <= 65535) \
                 or s.protocol not in TRANSPORTS:
             problems.append(f"{value} service")
@@ -221,6 +281,26 @@ def _json_list(value: Any) -> list[str]:
     return [_safe_text(i, 100) for i in items if isinstance(i, (str, int))] if isinstance(items, list) else []
 
 
+def _scan_list(value: Any, problems: list[str], where: str) -> list[str]:
+    """A JSON list (or list) of strings. Absent (None) -> []. Supplied but malformed -> [] and a problem.
+
+    Examples: '["nmap"]' -> ["nmap"]; None -> []; "not json", '{"a": 1}', '[1]' -> [] + problem.
+    """
+    if value is None:
+        return []
+    items = value
+    if isinstance(value, str):
+        try:
+            items = json.loads(value)
+        except ValueError:
+            problems.append(where)
+            return []
+    if not isinstance(items, list) or len(items) > _MAX_META_ITEMS or not all(isinstance(i, str) for i in items):
+        problems.append(where)
+        return []
+    return items
+
+
 def _safe_scan(s: dict, problems: list[str]) -> dict:
     """A scan record for the appendix: times validated, tools allow-listed, targets must be IPs/CIDRs."""
     def t(key):
@@ -229,9 +309,9 @@ def _safe_scan(s: dict, problems: list[str]) -> dict:
             problems.append(f"scan {key}")
             return None
         return v
-    tools = [_tool(tool, problems, "scan tool") for tool in _json_list(s.get("tools"))]
+    tools = [_tool(tool, problems, "scan tool") for tool in _scan_list(s.get("tools"), problems, "scan tools")]
     targets = []
-    for target in _json_list(s.get("targets")):
+    for target in _scan_list(s.get("targets"), problems, "scan targets"):
         try:
             targets.append(str(ipaddress.ip_network(target, strict=False)).removesuffix("/32").removesuffix("/128"))
         except ValueError:
@@ -242,6 +322,21 @@ def _safe_scan(s: dict, problems: list[str]) -> dict:
         reason = "unknown"
     return {"started_at": t("started_at"), "finished_at": t("finished_at"), "tools": tools, "targets": targets,
             "stopped_reason": reason}
+
+
+def _records(value: Any, kind: type, problems: list[str], where: str) -> list:
+    """Items of an iterable that are of `kind`; anything else (or a non-iterable) is counted as a problem."""
+    if value is None:
+        return []
+    try:
+        items = list(value)
+    except TypeError:
+        problems.append(where)
+        return []
+    good = [i for i in items if isinstance(i, kind)]
+    if len(good) != len(items):
+        problems.append(f"{len(items) - len(good)} malformed {where}(s)")
+    return good
 
 
 # --- Metadata for the appendix (task 1.7 supplies it) -----------------------------------------------------
@@ -699,22 +794,31 @@ def render_report(findings: Iterable[Finding], *, layout: str = "host", mode: st
         # A customer report is always complete: open, verified and accepted-risk findings, no filtering.
         raise ValueError("a customer report always includes every open, verified and accepted-risk finding")
 
-    findings = list(findings)
     problems: list[str] = []
-    unknown_status = sum(1 for f in findings if f.status not in ALL_STATUSES)
+    unknown_status = 0
+    checked: list[tuple[Finding, list[str]]] = []
+    for f in _records(findings, Finding, problems, "finding record"):
+        if f.status not in ALL_STATUSES:
+            unknown_status += 1
+            continue
+        if f.status in wanted:
+            checked.append(_safe_finding(f))
     if unknown_status:
         problems.append(f"{unknown_status} finding(s) with an unknown status")
+    # Number AFTER checking, so order and IDs follow the corrected risk (risk first, CONVENTIONS §6).
+    checked.sort(key=lambda item: _order_key(item[0]))
     numbered: list[ReportFinding] = []
-    for rf in number_findings(findings, wanted):
-        safe, issues = _safe_finding(rf.finding)
-        numbered.append(ReportFinding(rf.seq, safe))
+    for seq, (safe, issues) in enumerate(checked, 1):
+        rf = ReportFinding(seq, safe)
+        numbered.append(rf)
         problems.extend(f"{rf.id} {i}" for i in issues)
     # SPEC §6: a High/Critical finding reaches a customer only after a person verified it. The status is
     # what counts; needs_validation alone is not trusted (it can disagree with the status).
     unverified = [rf for rf in numbered
                   if rf.finding.severity in ("critical", "high") and rf.finding.status != "verified"]
-    safe_assets = [a for a in (_safe_asset(a, problems) for a in assets) if a is not None]
-    safe_scans = [_safe_scan(s, problems) for s in scans if isinstance(s, dict)]
+    safe_assets = [a for a in (_safe_asset(a, problems) for a in _records(assets, Asset, problems, "asset record"))
+                   if a is not None]
+    safe_scans = [_safe_scan(s, problems) for s in _records(scans, dict, problems, "scan record")]
     meta = metadata_from(metadata)
     if meta.invalid:
         problems.append("metadata " + ", ".join(meta.invalid))

@@ -810,3 +810,193 @@ def test_bad_scan_records_block_customer_report_and_are_not_shown():
     assert {"scan tool", "scan target", "scan stopped_reason"} <= set(err.value.problems)
     html = rp.render_report([], scans=scans)
     assert LEAK not in html and "10.0.0.1" in html
+
+
+# === Round 3 review (R3-01 ... R3-05) =========================================================================
+
+def _ok():
+    """A consistent, verified High finding (risk high = matrix(high, medium))."""
+    return _verified_high()
+
+
+# --- R3-01: risk must match the matrix -----------------------------------------------------------------------
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+@pytest.mark.parametrize("likelihood, impact, stored", [("high", "high", "low"), ("high", "medium", "critical"),
+                                                         ("low", "low", "medium"), ("medium", "high", "medium")])
+def test_customer_refuses_risk_that_disagrees_with_the_matrix(layout, likelihood, impact, stored):
+    f = dataclasses.replace(_ok(), likelihood=likelihood, business_impact=impact, risk_rating=stored)
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([f], layout=layout, mode="customer")
+    assert "FND-001 risk_rating" in err.value.problems
+
+
+@pytest.mark.parametrize("field, value", [("likelihood", "bogus"), ("likelihood", None), ("business_impact", 3),
+                                          ("business_impact", "critical"), ("risk_rating", "extreme")])
+def test_customer_refuses_invalid_risk_inputs(field, value):
+    with pytest.raises(rp.ReportRefused):
+        rp.render_report([dataclasses.replace(_ok(), **{field: value})], mode="customer")
+
+
+def test_draft_shows_the_corrected_risk_and_sorts_by_it():
+    low_but_critical = dataclasses.replace(findings(result("a", port=23, severity="low"))[0],
+                                           likelihood="high", business_impact="high", risk_rating="low")
+    medium = findings(result("b", port=24))[0]
+    html = rp.render_report([medium, low_but_critical])
+    assert "stored value(s) failed the sanitizing check" in html
+    first = re.search(r'id="FND-001".*?class="title">([^<]+)<', html).group(1)
+    assert first == "a" and 'risk-critical"><div class="n">1<' in html
+
+
+def test_consistent_risk_passes():
+    f = dataclasses.replace(_ok(), business_impact="high", risk_rating="critical")
+    assert "Customer report" in rp.render_report([f], mode="customer")
+
+
+# --- R3-02: malformed scan records are never dropped silently ---------------------------------------------------
+
+GOOD_SCAN = {"started_at": "2026-11-29T12:00:00Z", "finished_at": "2026-11-29T12:00:00Z", "tools": '["nmap"]',
+             "targets": f'["{H1}"]', "stopped_reason": None}
+
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+@pytest.mark.parametrize("scans", [["not a scan record"], [None], [GOOD_SCAN, 42], 42])
+def test_non_dict_scan_records_refuse_customer_report(layout, scans):
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([_ok()], layout=layout, mode="customer", scans=scans)
+    assert any("scan record" in p for p in err.value.problems)
+    assert "failed the sanitizing check" in rp.render_report([_ok()], layout=layout, scans=scans)
+
+
+@pytest.mark.parametrize("field", ["tools", "targets"])
+@pytest.mark.parametrize("bad", ["not json", '{"a": 1}', "[1, 2]", '"nmap"', 7, ["nmap", None]])
+def test_malformed_scan_lists_refuse_customer_report(field, bad):
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([_ok()], mode="customer", scans=[{**GOOD_SCAN, field: bad}])
+    assert f"scan {field}" in err.value.problems
+
+
+def test_absent_optional_scan_values_are_fine():
+    scan = {"started_at": "2026-11-29T12:00:00Z"}
+    html = rp.render_report([_ok()], mode="customer", scans=[scan])
+    assert "Customer report" in html and "(1 scan(s))" in html
+
+
+# --- R3-03: contradictory verification state ------------------------------------------------------------------
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+@pytest.mark.parametrize("severity", ["critical", "high", "medium", "low"])
+def test_verified_but_needs_validation_is_refused(layout, severity):
+    f = dataclasses.replace(_ok(), severity=severity, needs_validation=True)
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([f], layout=layout, mode="customer")
+    assert "FND-001 verification state" in err.value.problems
+
+
+@pytest.mark.parametrize("value", [None, 0, "false", 1])
+def test_needs_validation_must_be_a_boolean(value):
+    with pytest.raises(rp.ReportRefused):
+        rp.render_report([dataclasses.replace(_ok(), needs_validation=value)], mode="customer")
+
+
+@pytest.mark.parametrize("severity, status, flag, publishable", [
+    ("critical", "verified", False, True), ("critical", "verified", True, False),
+    ("critical", "open", False, False), ("critical", "open", True, False),
+    ("high", "accepted-risk", False, False), ("medium", "open", True, True), ("medium", "open", False, True),
+])
+def test_state_combinations(severity, status, flag, publishable):
+    f = dataclasses.replace(_ok(), severity=severity, status=status, needs_validation=flag)
+    if publishable:
+        assert "Customer report" in rp.render_report([f], mode="customer")
+    else:
+        with pytest.raises(rp.ReportRefused):
+            rp.render_report([f], mode="customer")
+
+
+def test_store_transitions_always_produce_publishable_states():
+    group = Group("lab", "g")
+    (f,) = findings(result(severity="critical"))
+    with Store() as db:
+        db.save_findings(group, [f])
+        for status in ("verified", "open", "accepted-risk", "verified"):
+            db.set_status(group, f.fingerprint, status)
+            (stored,) = db.findings(group)
+            _, problems = rp._safe_finding(stored)
+            assert "verification state" not in problems, status
+        assert "Customer report" in rp.render_report(db.findings(group), mode="customer")
+
+
+# --- R3-04: finding protocol ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+@pytest.mark.parametrize("proto", ["key=TOPSECRET", "TCP", "ip", "", "tcp\x00", 6])
+def test_invalid_finding_protocol_is_refused_and_never_shown(layout, proto):
+    f = dataclasses.replace(_ok(), protocol=proto)
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([f], layout=layout, mode="customer")
+    assert "FND-001 protocol" in err.value.problems
+    html = rp.render_report([f], layout=layout, expanded=True)
+    assert LEAK not in html and "failed the sanitizing check" in html
+
+
+@pytest.mark.parametrize("proto", [None, "tcp", "udp", "sctp"])
+def test_valid_finding_protocols_pass(proto):
+    assert "Customer report" in rp.render_report([dataclasses.replace(_ok(), protocol=proto)], mode="customer")
+
+
+# --- R3-05: malformed collections and fields never crash --------------------------------------------------------
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+@pytest.mark.parametrize("field, value", [
+    ("evidence", None), ("cve", None), ("references", None), ("evidence", "proof"), ("cve", "CVE-2011-2523"),
+    ("references", 5), ("evidence", ("not evidence",)), ("evidence", ()), ("cve", (None,)),
+    ("references", (None, b"x")), ("cve", ("CVE-2011-2523",) * 21), ("references", ("https://a.example",) * 21),
+    ("evidence", (Evidence("p", f"{H1}:80", "nuclei", "2026-11-29T12:00:00Z"),) * 51),
+    ("title", None), ("description", 5), ("remediation", ["x"]), ("first_seen", None), ("last_seen", 12),
+    ("asset", None), ("rule_id", None), ("tool", None), ("port", "80"), ("cvss", "9.8"), ("category", None),
+    ("severity", None),
+])
+def test_malformed_finding_fields_refuse_customer_report_without_crashing(layout, field, value):
+    f = dataclasses.replace(_ok(), **{field: value})
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([f], layout=layout, mode="customer")
+    assert err.value.problems and all(LEAK not in p for p in err.value.problems)
+    html = rp.render_report([f], layout=layout, expanded=True)            # a draft renders, flagged
+    assert "failed the sanitizing check" in html
+
+
+@pytest.mark.parametrize("bad", [None, "x", 42, {"a": 1}])
+def test_non_finding_records_refuse_customer_report(bad):
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([_ok(), bad], mode="customer")
+    assert "1 malformed finding record(s)" in err.value.problems
+
+
+@pytest.mark.parametrize("assets", [[None], ["x"], [Asset("ip", H1, None)], [Asset("ip", H1, ("svc",))]])
+def test_malformed_assets_refuse_customer_report(assets):
+    with pytest.raises(rp.ReportRefused):
+        rp.render_report([_ok()], mode="customer", assets=assets)
+
+
+def test_diagnostics_never_contain_values():
+    f = dataclasses.replace(_ok(), protocol="key=TOPSECRET", tool="password=TOPSECRET", title="token=TOPSECRET",
+                            evidence=(Evidence("Bearer TOPSECRET", "x?token=TOPSECRET", "TOPSECRET", "TOPSECRET"),))
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([f], mode="customer", scans=[{"tools": '["TOPSECRET"]', "targets": "TOPSECRET"}],
+                         group_label="TOPSECRET", metadata={"depth": "TOPSECRET"})
+    assert "TOPSECRET" not in str(err.value) and LEAK not in " ".join(err.value.problems)
+
+
+# --- CLI: a refused customer export writes nothing and replaces nothing ------------------------------------------
+
+def test_cli_refused_final_does_not_replace_an_existing_report(lab_db, tmp_path, capsys):
+    out = tmp_path / "reports" / "final.html"
+    out.parent.mkdir(mode=0o700)
+    out.write_text("previous report")
+    os.chmod(out, 0o600)
+    for layout in rp.LAYOUTS:
+        assert rp.main(["--db", lab_db, "--group", "metasploitable", "--layout", layout, "--final",
+                        "--out", str(out)]) == 3
+    assert out.read_text() == "previous report"
+    assert [p.name for p in out.parent.iterdir()] == ["final.html"]
+    assert "REFUSED" in capsys.readouterr().err
