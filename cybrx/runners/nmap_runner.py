@@ -36,7 +36,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from cybrx import config
-from cybrx.runners.common import log_refused, select_addresses, supervise, utcnow
+from cybrx.sanitize import clean, redact_text
+from cybrx.runners.common import log_refused, save_raw, select_addresses, supervise, utcnow
 from cybrx.scope import Decision, Resolver, Scope, check_targets, default_resolver
 
 logger = logging.getLogger("cybrx.nmap")
@@ -111,6 +112,7 @@ class Service:
     version: str
     extrainfo: str
     cpe: tuple[str, ...]
+    method: str = ""      # how nmap named the service: "probed" (fingerprint match) or "table" (port-number guess)
 
 
 @dataclass(frozen=True)
@@ -251,13 +253,25 @@ def parse(raw: RawResult | bytes) -> NmapRun:
             version = elem.get("version")
             first = False
         if event == "end" and elem.tag == "hosts" and elem.get("up") is not None:
-            hosts_up, hosts_down = int(elem.get("up", "0")), int(elem.get("down", "0"))
+            hosts_up, hosts_down = _count(elem.get("up")), _count(elem.get("down"))
         if event == "end" and elem.tag == "host":
             hosts.append(_parse_host(elem))
             elem.clear()
     if first:
         raise ValueError("not nmap XML output")
     return NmapRun(version, tuple(hosts), truncated, hosts_up, hosts_down)
+
+
+def _port_number(value: str | None) -> int | None:
+    """portid as 1-65535, else None. Examples: "21" -> 21; "0", "70000", "abc", None -> None."""
+    if value is None or not value.strip().isdigit():
+        return None
+    port = int(value)
+    return port if 1 <= port <= 65535 else None
+
+
+def _count(value: str | None) -> int | None:
+    return int(value) if value is not None and value.strip().isdigit() else None
 
 
 def _parse_host(elem: ET.Element) -> HostResult:
@@ -272,8 +286,12 @@ def _parse_host(elem: ET.Element) -> HostResult:
     services = []
     for p in elem.findall("ports/port"):
         state_el, svc = p.find("state"), p.find("service")
+        port = _port_number(p.get("portid"))
+        if port is None:
+            logger.warning(json.dumps({"event": "invalid_nmap_port"}))
+            continue
         services.append(Service(
-            port=int(p.get("portid", "0")),
+            port=port,
             protocol=p.get("protocol", ""),
             state=state_el.get("state", "") if state_el is not None else "",
             name=svc.get("name", "") if svc is not None else "",
@@ -281,6 +299,7 @@ def _parse_host(elem: ET.Element) -> HostResult:
             version=svc.get("version", "") if svc is not None else "",
             extrainfo=svc.get("extrainfo", "") if svc is not None else "",
             cpe=tuple(c.text or "" for c in svc.findall("cpe")) if svc is not None else (),
+            method=svc.get("method", "") if svc is not None else "",
         ))
     return HostResult(address, status_el.get("state", "") if status_el is not None else "",
                       mac, vendor, hostnames, tuple(services))
@@ -294,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--by", required=True, help="who authorised this lab scan (SBD-05)")
     ap.add_argument("--ports", help="e.g. 21,22,80-90 (default: top 1000 TCP ports)")
     ap.add_argument("--timing", default="T3", choices=TIMINGS)
+    ap.add_argument("--save-raw", metavar="PATH",
+                    help="lab only: also save the raw output (owner-only file) for the normalizer")
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s", stream=sys.stderr)
@@ -302,15 +323,17 @@ def main(argv: list[str] | None = None) -> int:
     raw = run(lab_scope(args.by), args.targets, NmapOptions(ports=args.ports, timing=args.timing))
     for d in raw.blocked:
         print(f"BLOCKED  {d.target}: {d.reason}", file=sys.stderr)
+    if args.save_raw and raw.stopped_reason != "no_targets":
+        print(f"Raw output saved to {save_raw(args.save_raw, "nmap", raw)}", file=sys.stderr)
     if raw.stopped_reason == "no_targets":
         print("Nothing in scope to scan.", file=sys.stderr)
         return 2
     result = parse(raw)
     for host in result.hosts:
-        print(f"\n{host.address}  ({host.status})")
+        print(f"\n{clean(host.address, 64)}  ({clean(host.status, 20)})")
         for s in host.open_services:
             detail = " ".join(x for x in (s.product, s.version, f"({s.extrainfo})" if s.extrainfo else "") if x)
-            print(f"  {s.port:>5}/{s.protocol:<4} {s.name:<12} {detail}")
+            print(f"  {s.port:>5}/{clean(s.protocol, 8):<4} {redact_text(s.name, 30):<12} {redact_text(detail, 200)}")
     total = sum(len(h.open_services) for h in result.hosts)
     print(f"\n{len(result.hosts)} host(s), {total} open port(s); nmap {result.nmap_version}")
     if result.hosts_down:

@@ -44,3 +44,13 @@ Take a snapshot of Kali and Metasploitable after Phase 0 passes (e.g. `clean-lab
 
 `CYBRX_MODE=development` is the default: the scope guard blocks everything outside `CYBRX_LAB_NETWORKS`
 (default `192.168.56.0/24`), whatever a scope allows (SBD-07). Never set `CYBRX_MODE=production` on the lab Kali.
+
+## Raw scan files (`--save-raw`)
+
+`scans/*.json` hold **working passwords and command output**. They are created owner-only (folder 0700,
+files 0600), never pushed (`.gitignore`), and kept `CYBRX_RAW_RETENTION_DAYS` days (default 30, SBD-45).
+After that the normaliser refuses them. Delete expired files with:
+```
+python -m cybrx.runners.common purge scans/
+```
+Never paste or upload these files to an AI assistant or a chat.

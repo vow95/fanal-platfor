@@ -48,6 +48,7 @@ A group can hold targets for all three modules.
 | D-11 | **Customer-selectable scan profiles:** customers choose depth and speed from preset profiles (§7a), never raw tool settings; server-side caps always apply | Decided |
 | D-12 | **Check policy:** default-password checks always on; deep credential guessing and exploit-style checks only by explicit opt-in (`docs/decisions/ADR-003-check-policy.md`) | Decided |
 | D-13 | **One finding, many proofs:** a vulnerability on one host/port is one finding holding a list of evidence items; reports come in two customer-chosen layouts, by host and by vulnerability (§7) | Decided |
+| D-14 | **Protocol in the fingerprint:** `sha256(asset \| protocol \| port \| rule_id)`, so the same check on TCP and UDP gives two findings (ADR-004) | Decided |
 
 New decisions are added here (or as `docs/decisions/ADR-NNN.md`) before code depends on them.
 
@@ -114,7 +115,7 @@ A nightly job syncs all feeds into the database. Stored results can be re-matche
 **One finding, many proofs (D-13).** A vulnerability on one host and port is **one** finding, however many times
 the tool matched it. Each match becomes an evidence item under that finding.
 *Example:* nuclei reports `ftp-weak-credentials` 8 times on `192.168.56.104:21` (one per working login) →
-one finding "FTP Service - Credential Weakness" with 8 proofs (`msfadmin / ms****in`, `user / u**r`, …).
+one finding "FTP Service - Credential Weakness" with 8 proofs (`msfadmin / m*****`, `user / u*****`, …).
 
 **Two report layouts — the customer chooses (D-13):**
 

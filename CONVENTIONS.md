@@ -29,9 +29,11 @@ cybrx/
 │   ├── config.py             BRAND_NAME, paths, rate limits
 │   ├── scope.py              scope guard (runs before every tool)
 │   ├── runners/
+│   │   ├── common.py         shared target selection, process supervision, --save-raw
 │   │   ├── nmap_runner.py
 │   │   └── nuclei_runner.py
-│   ├── normalize.py          tool output → Finding
+│   ├── sanitize.py           redaction / allow-list boundary for scanner text (SBD-44)
+│   ├── normalize.py          tool output → Finding (one per host+port+check, many proofs)
 │   ├── risk.py               likelihood × impact → risk_rating
 │   ├── store.py              SQLite, de-duplication
 │   ├── report.py             HTML report
@@ -91,14 +93,20 @@ Customer → Group → Scope → Asset → Scan → Finding
 | `tool` | str | Source tool | `nuclei` |
 | `rule_id` | str | Tool's check ID | `CVE-2011-2523` (nuclei template id) |
 | `description` | str | What it is | |
-| `evidence` | list[Evidence] | One item per match (D-13), each redacted: `{detail, matched_at, tool, observed_at}`. Passwords masked to first and last character; command output (e.g. `/etc/passwd` lines) replaced by a summary | `[{"detail": "login accepted: msfadmin / ms****in", "matched_at": "192.168.56.104:21", …}]` |
+| `evidence` | list[Evidence] | One item per match (D-13), each redacted: `{detail, matched_at, tool, observed_at}`. Passwords reduced to their first character plus a fixed `*****` (length hidden); command output (e.g. `/etc/passwd` lines) replaced by a summary | `[{"detail": "login accepted: msfadmin / m*****", "matched_at": "192.168.56.104:21", …}]` |
 | `remediation` | str | How to fix | `Upgrade vsftpd to a maintained version` |
 | `references` | list[str] | Links | NVD URL |
 | `compliance_tags` | list[str] | Framework mappings (for future PCI/governance modules) | `["PCI-DSS-6.3.3"]` |
 | `status` | enum | `open` \| `fixed` \| `accepted-risk` \| `false-positive` \| `verified` | `open` |
 | `needs_validation` | bool | High/Critical not yet re-checked | `true` |
 | `first_seen` / `last_seen` | datetime (UTC, ISO 8601) | | `2026-11-16T20:00:00Z` |
-| `fingerprint` | str | `sha256(asset + "|" + str(port) + "|" + rule_id)` | `9f2c…` |
+| `fingerprint` | str | `sha256(asset + "|" + protocol + "|" + str(port) + "|" + rule_id)`, protocol `""` when unknown (ADR-004) | `9f2c…` |
+
+**Normaliser rules (task 1.4):**
+- *Sanitising boundary (SBD-44):* every scanner-controlled string (title, description, remediation, references, `matched_at`, usernames, extracted values, nmap service fields) passes through `cybrx/sanitize.py` before it is stored or shown. Short values are allow-listed or withheld; free text is redacted and length-capped; output of command-execution checks is replaced by a fixed summary. *Example:* extracted `dGhpc2lzYXNlY3JldA…` → `extracted: [1 value(s) withheld]`.
+- *Invalid severity:* if the tool reports no valid severity, it is derived from CVSS; with no CVSS it is `high`. Either way `needs_validation` is `true` and the description says so (fail safe, never silently `info`).
+- *Merging:* results with one fingerprint take title, description, CVSS and remediation from the most severe result; CVEs and references are combined; every distinct proof is kept, up to 50 (extra proofs are counted in a last item).
+- *Rejected results:* nuclei results with invalid fields, an invalid port, or `ip`/`host`/`matched-at` naming different hosts are dropped and counted, never attributed to another host.
 
 **Category examples:** SQL injection → `injection`; IDOR → `authorization`; default admin password → `authentication`; directory listing → `misconfiguration`; exposed `.git` folder → `exposure`; outdated OpenSSH with CVEs → `vulnerable-component`.
 
