@@ -63,3 +63,18 @@ python -m cybrx.store --db scans/cybrx.db --group metasploitable scans/nmap-1.js
 ```
 Run it again after a new scan: existing findings are **updated** (`last_seen` moves on), never duplicated.
 *Example:* first import "24 new, 0 updated"; after a re-scan "0 new, 24 updated" (plus any genuinely new findings).
+
+## Report (task 1.6)
+
+Build the HTML report from the database, in either layout. Reports go into an owner-only folder (`chmod 700`)
+that is not a symlink; files are written atomically and owner-only:
+```
+python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout host --out scans/reports/host.html
+python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout vuln --out scans/reports/vuln.html
+```
+- Default: **internal draft**, always marked "INTERNAL DRAFT — not for customer delivery".
+- `--final`: the **customer report**, always complete (no status filter). Refused (exit code 3, nothing written)
+  while any High/Critical finding is not in status `verified` (accepted-risk is not a verification), or any stored
+  value fails the report's checks. Validate first: status `verified` or `false-positive` (`Store.set_status`;
+  a CLI for it comes with task 1.7). Moving a finding out of `verified` makes it need validation again.
+- `--print`: every finding, proof and reference open, for printing / PDF.
