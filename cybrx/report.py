@@ -16,8 +16,10 @@ tool versions, scans, glossary).
 Two modes:
 - "draft" (default, internal): always marked INTERNAL DRAFT; may contain unvalidated
   High/Critical findings (SPEC.md §6) and re-redacted records, both counted in the banner.
-- "customer": refused (ReportRefused) while any included High/Critical finding needs validation,
-  or while any record fails the report's sanitizing check. Nothing is written when refused.
+- "customer": always complete (every open, verified and accepted-risk finding; no status filter).
+  Refused (ReportRefused) while any High/Critical finding is not in status "verified" (SPEC §6;
+  needs_validation alone is not trusted, accepted-risk is not a verification), or while any finding,
+  asset, scan record, metadata value or label fails the report's checks. Nothing is written when refused.
 
 Security:
 - Report boundary (SBD-44): every Finding, Asset, scan record and metadata value is checked again
@@ -61,6 +63,9 @@ from cybrx.sanitize import clean, is_secret_key, redact_text, sanitize_url
 LAYOUTS = ("host", "vuln")
 MODES = ("draft", "customer")
 REPORTED_STATUSES = ("open", "verified", "accepted-risk")
+ALL_STATUSES = REPORTED_STATUSES + ("fixed", "false-positive")
+KNOWN_TOOLS = ("nmap", "nuclei")            # scanners CybrX runs today (SPEC §4, Phase 1)
+TRANSPORTS = ("tcp", "udp", "sctp", "ip")
 _RISK_ORDER = ("critical", "high", "medium", "low")
 _SEVERITY_ORDER = nz.SEVERITY_ORDER
 _CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
@@ -111,6 +116,17 @@ def _check(text: object, fn, problems: list[str], where: str) -> str:
     return out + ("…" if core != text and out == core else "")
 
 
+def _tool(value: object, problems: list[str], where: str) -> str:
+    """Only known scanner names pass (allow-list); anything else is "unknown" and a problem.
+
+    Example: "nuclei" -> "nuclei"; "key=TOPSECRET" -> "unknown".
+    """
+    if isinstance(value, str) and value in KNOWN_TOOLS:
+        return value
+    problems.append(where)
+    return "unknown"
+
+
 def _cap(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
@@ -132,8 +148,7 @@ def _safe_finding(f: Finding) -> tuple[Finding, list[str]]:
     if rule_id is None:
         rule_id, _ = "invalid-rule-id", p.append("rule_id")
     for name, value, allowed in (("severity", f.severity, _SEVERITY_ORDER), ("risk", f.risk_rating, _RISK_ORDER),
-                                 ("category", f.category, nz.CATEGORIES), ("status", f.status, REPORTED_STATUSES
-                                                                            + ("fixed", "false-positive"))):
+                                 ("category", f.category, nz.CATEGORIES), ("status", f.status, ALL_STATUSES)):
         if value not in allowed:
             p.append(name)
     port = f.port if isinstance(f.port, int) and not isinstance(f.port, bool) and 1 <= f.port <= 65535 else None
@@ -156,14 +171,14 @@ def _safe_finding(f: Finding) -> tuple[Finding, list[str]]:
         evidence.append(Evidence(
             _cap(_check(ev.detail, one, p, "evidence"), nz.MAX_DETAIL_CHARS),
             _cap(_check(ev.matched_at, url, p, "evidence location"), nz.MAX_DETAIL_CHARS),
-            _cap(_check(ev.tool, lambda t: clean(t, _BIG), p, "evidence tool"), 20), when))
+            _tool(ev.tool, p, "evidence tool"), when))
     refs = tuple(_cap(_check(r, url, p, "reference"), nz.MAX_REFERENCE_CHARS) for r in f.references)
     safe = replace(
         f, asset=asset, rule_id=rule_id, port=port, cvss=cvss, cve=tuple(cves),
         title=_cap(_check(f.title, one, p, "title"), nz.MAX_TITLE_CHARS),
         description=_cap(_check(f.description, multi, p, "description"), nz.MAX_DESCRIPTION_CHARS),
         remediation=_cap(_check(f.remediation, multi, p, "remediation"), nz.MAX_REMEDIATION_CHARS),
-        tool=_cap(_check(f.tool, lambda t: clean(t, _BIG), p, "tool"), 20),
+        tool=_tool(f.tool, p, "tool"),
         protocol=f.protocol if f.protocol in ("tcp", "udp", "sctp") else None,
         evidence=tuple(evidence), references=refs[:nz.MAX_REFERENCES],
         first_seen=_cap(_check(f.first_seen, one, p, "first_seen"), 40),
@@ -176,15 +191,26 @@ def _safe_text(value: object, limit: int = 200) -> str:
     return redact_text(value, limit)
 
 
-def _safe_asset(a: Asset) -> Asset | None:
+def _safe_asset(a: Asset, problems: list[str]) -> Asset | None:
+    """A scanned host for the report. Services with an unknown transport are dropped (never shown);
+    names/products/versions are re-checked with the sanitizer. Problems name fields, never values."""
     try:
         value = str(ipaddress.ip_address(a.value))
-    except ValueError:
+    except (TypeError, ValueError):
+        problems.append("asset address")
         return None
-    services = tuple(ServiceInfo(s.port, clean(s.protocol, 8), _safe_text(s.name, 64), _safe_text(s.product, 100),
-                                 _safe_text(s.version, 64))
-                     for s in a.services if isinstance(s.port, int) and 1 <= s.port <= 65535)
-    return Asset("ip", value, services)
+    services = []
+    for s in a.services:
+        if not (isinstance(s.port, int) and not isinstance(s.port, bool) and 1 <= s.port <= 65535) \
+                or s.protocol not in TRANSPORTS:
+            problems.append(f"{value} service")
+            continue
+        services.append(ServiceInfo(
+            s.port, s.protocol,
+            _cap(_check(s.name, lambda t: redact_text(t, _BIG), problems, f"{value} service name"), 64),
+            _cap(_check(s.product, lambda t: redact_text(t, _BIG), problems, f"{value} service product"), 100),
+            _cap(_check(s.version, lambda t: redact_text(t, _BIG), problems, f"{value} service version"), 64)))
+    return Asset("ip", value, tuple(services))
 
 
 def _json_list(value: Any) -> list[str]:
@@ -195,13 +221,27 @@ def _json_list(value: Any) -> list[str]:
     return [_safe_text(i, 100) for i in items if isinstance(i, (str, int))] if isinstance(items, list) else []
 
 
-def _safe_scan(s: dict) -> dict:
+def _safe_scan(s: dict, problems: list[str]) -> dict:
+    """A scan record for the appendix: times validated, tools allow-listed, targets must be IPs/CIDRs."""
     def t(key):
         v = s.get(key)
-        return v if isinstance(v, str) and _TIME_RE.fullmatch(v) else None
-    return {"started_at": t("started_at"), "finished_at": t("finished_at"), "tools": _json_list(s.get("tools")),
-            "targets": _json_list(s.get("targets")),
-            "stopped_reason": _safe_text(s.get("stopped_reason"), 60) if s.get("stopped_reason") else None}
+        if v is not None and not (isinstance(v, str) and _TIME_RE.fullmatch(v)):
+            problems.append(f"scan {key}")
+            return None
+        return v
+    tools = [_tool(tool, problems, "scan tool") for tool in _json_list(s.get("tools"))]
+    targets = []
+    for target in _json_list(s.get("targets")):
+        try:
+            targets.append(str(ipaddress.ip_network(target, strict=False)).removesuffix("/32").removesuffix("/128"))
+        except ValueError:
+            problems.append("scan target")
+    reason = s.get("stopped_reason")
+    if reason is not None and not (isinstance(reason, str) and re.fullmatch(r"[a-z_ -]{1,40}", reason)):
+        problems.append("scan stopped_reason")
+        reason = "unknown"
+    return {"started_at": t("started_at"), "finished_at": t("finished_at"), "tools": tools, "targets": targets,
+            "stopped_reason": reason}
 
 
 # --- Metadata for the appendix (task 1.7 supplies it) -----------------------------------------------------
@@ -235,21 +275,45 @@ class ReportMetadata:
     invalid: tuple[str, ...] = field(default=())     # names of fields that were given but rejected
 
 
-def metadata_from(data: dict | ReportMetadata | None) -> ReportMetadata:
-    """Validate metadata (a dict, e.g. from JSON). Invalid values are dropped and their field named."""
-    earlier: tuple[str, ...] = ()
-    if isinstance(data, ReportMetadata):             # re-check, keeping what was already rejected
-        earlier = data.invalid
-        data = {k: getattr(data, k) for k in ReportMetadata.__dataclass_fields__ if k != "invalid"}
+_META_FIELDS = tuple(k for k in ReportMetadata.__dataclass_fields__ if k != "invalid")
+_MAX_META_ITEMS = 100
+
+
+def _items(value: Any, bad: list[str], name: str) -> list:
+    """A list/tuple of at most 100 items; None -> []; anything else (str, int, dict...) is invalid."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)) or len(value) > _MAX_META_ITEMS:
+        bad.append(name)
+        return []
+    return list(value)
+
+
+def metadata_from(data: Any) -> ReportMetadata:
+    """Validate metadata (a dict, e.g. from JSON, or a ReportMetadata). Never raises.
+
+    Invalid values are dropped and only their field NAME is recorded in `invalid` (a known field
+    name, or "metadata" for an unusable whole); values never reach the report.
+    Example: {"depth": "insane", "scope_allow": 42} -> depth None, scope_allow (), invalid ("depth", "scope_allow").
+    """
+    earlier: set[str] = set()
+    if isinstance(data, ReportMetadata):             # re-check every field of an object too
+        given = data.invalid if isinstance(data.invalid, tuple) else ("metadata",)
+        earlier = {n for n in given if n in _META_FIELDS}
+        if any(n not in _META_FIELDS for n in given):
+            earlier.add("metadata")                  # an unknown diagnostic is never shown, only flagged
+        data = {k: getattr(data, k) for k in _META_FIELDS}
+    if data is None:
+        return ReportMetadata()
     if not isinstance(data, dict):
-        return ReportMetadata(invalid=("metadata",) if data is not None else ())
+        return ReportMetadata(invalid=("metadata",))
     bad: list[str] = []
     out: dict[str, Any] = {}
 
     versions = []
-    for item in data.get("tool_versions") or ():
+    for item in _items(data.get("tool_versions"), bad, "tool_versions"):
         ok = isinstance(item, (list, tuple)) and len(item) == 2 and all(isinstance(x, str) for x in item)
-        if ok and re.fullmatch(r"[a-z0-9._-]{1,30}", item[0]) and re.fullmatch(r"v?[0-9][0-9A-Za-z.+-]{0,29}", item[1]):
+        if ok and item[0] in KNOWN_TOOLS and re.fullmatch(r"v?[0-9][0-9A-Za-z.+-]{0,29}", item[1]):
             versions.append((item[0], item[1]))
         else:
             bad.append("tool_versions")
@@ -257,19 +321,18 @@ def metadata_from(data: dict | ReportMetadata | None) -> ReportMetadata:
     for key, allowed in (("depth", DEPTHS), ("speed", SPEEDS)):
         v = data.get(key)
         if v is not None:
-            if v in allowed:
+            if isinstance(v, str) and v in allowed:
                 out[key] = v
             else:
                 bad.append(key)
     for key in ("scope_allow", "scope_deny"):
         nets = []
-        for v in data.get(key) or ():
+        for v in _items(data.get(key), bad, key):
             try:
-                nets.append(str(ipaddress.ip_network(v, strict=False)) if isinstance(v, str) else None)
+                if not isinstance(v, str):
+                    raise ValueError
+                nets.append(str(ipaddress.ip_network(v, strict=False)))
             except ValueError:
-                nets.append(None)
-            if nets[-1] is None:
-                nets.pop()
                 bad.append(key)
         out[key] = tuple(nets)
     for key in ("scope_starts_at", "scope_ends_at", "authorised_at"):
@@ -281,11 +344,11 @@ def metadata_from(data: dict | ReportMetadata | None) -> ReportMetadata:
                 bad.append(key)
     v = data.get("authorised_by")
     if v is not None:
-        if isinstance(v, str) and 0 < len(v.strip()) <= 100 and redact_text(v, _BIG) == clean(v, _BIG):
-            out["authorised_by"] = clean(v, 100)
+        if isinstance(v, str) and re.fullmatch(r"[A-Za-z][A-Za-z .'-]{0,99}", v) and redact_text(v, _BIG) == v:
+            out["authorised_by"] = v
         else:
             bad.append("authorised_by")
-    return ReportMetadata(**out, invalid=tuple(sorted(set(bad) | set(earlier))))
+    return ReportMetadata(**out, invalid=tuple(sorted(set(bad) | earlier)))
 
 
 # --- Numbering ------------------------------------------------------------------------------------------
@@ -321,6 +384,8 @@ def number_findings(findings: Iterable[Finding], include_statuses: Iterable[str]
                     ) -> list[ReportFinding]:
     """Keep reportable findings, sort them and number them 1, 2, 3 ... (shown as FND-001 ...)."""
     wanted = set(include_statuses)
+    if not wanted <= set(ALL_STATUSES):
+        raise ValueError("unknown status in include_statuses")
     kept = sorted((f for f in findings if f.status in wanted), key=_order_key)
     return [ReportFinding(i, f) for i, f in enumerate(kept, 1)]
 
@@ -490,7 +555,8 @@ def _by_vulnerability(numbered: list[ReportFinding], expanded: bool) -> str:
             f'<summary><span class="title">{e(heading)}</span> '
             f'<span class="where">{len(items)} location(s) on {hosts} host(s)</span><br>'
             f'<span class="ratings">{_badge("risk", worst.risk_rating)} highest risk · '
-            f'{_badge("sev", worst.severity)} severity · <code>{e(worst.rule_id)}</code></span></summary>'
+            f'{_badge("sev", worst.severity)} severity · <code>{e(worst.rule_id)}</code> ({e(worst.tool)})'
+            f'</span></summary>'
             f'<div class="body">{shared}<h4 class="sub">Affected locations</h4>{"".join(instances)}</div></details>')
     return "".join(out) or "<p>No findings.</p>"
 
@@ -617,8 +683,8 @@ def render_report(findings: Iterable[Finding], *, layout: str = "host", mode: st
                   include_statuses: Iterable[str] = REPORTED_STATUSES) -> str:
     """The full HTML report.
 
-    mode="customer" raises ReportRefused (nothing rendered) while any included High/Critical
-    finding needs validation or any record fails the sanitizing check; the layout does not matter.
+    mode="customer" raises ReportRefused (nothing rendered) while any High/Critical finding is not
+    "verified", or any value fails the report's checks; the layout does not matter.
     expanded=True is the print/PDF mode: every finding, proof, fix and reference is open, with no
     collapsible element left, so nothing depends on clicking.
     """
@@ -626,36 +692,48 @@ def render_report(findings: Iterable[Finding], *, layout: str = "host", mode: st
         raise ValueError(f"layout must be one of {LAYOUTS}")
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
-    wanted = set(include_statuses)
-    if mode == "customer" and not wanted <= set(REPORTED_STATUSES):
-        raise ValueError("a customer report never includes false positives or fixed findings")
+    wanted = tuple(include_statuses)
+    if not set(wanted) <= set(ALL_STATUSES):
+        raise ValueError("unknown status in include_statuses")
+    if mode == "customer" and set(wanted) != set(REPORTED_STATUSES):
+        # A customer report is always complete: open, verified and accepted-risk findings, no filtering.
+        raise ValueError("a customer report always includes every open, verified and accepted-risk finding")
 
-    numbered: list[ReportFinding] = []
+    findings = list(findings)
     problems: list[str] = []
+    unknown_status = sum(1 for f in findings if f.status not in ALL_STATUSES)
+    if unknown_status:
+        problems.append(f"{unknown_status} finding(s) with an unknown status")
+    numbered: list[ReportFinding] = []
     for rf in number_findings(findings, wanted):
         safe, issues = _safe_finding(rf.finding)
         numbered.append(ReportFinding(rf.seq, safe))
         problems.extend(f"{rf.id} {i}" for i in issues)
-    unvalidated = [rf for rf in numbered
-                   if rf.finding.needs_validation and rf.finding.severity in ("critical", "high")]
+    # SPEC §6: a High/Critical finding reaches a customer only after a person verified it. The status is
+    # what counts; needs_validation alone is not trusted (it can disagree with the status).
+    unverified = [rf for rf in numbered
+                  if rf.finding.severity in ("critical", "high") and rf.finding.status != "verified"]
+    safe_assets = [a for a in (_safe_asset(a, problems) for a in assets) if a is not None]
+    safe_scans = [_safe_scan(s, problems) for s in scans if isinstance(s, dict)]
+    meta = metadata_from(metadata)
+    if meta.invalid:
+        problems.append("metadata " + ", ".join(meta.invalid))
+    label = _cap(_check(group_label, lambda t: redact_text(t, _BIG), problems, "group label"), 200)
     if mode == "customer":
-        refusal = [f"{rf.id} needs validation" for rf in unvalidated] + problems
+        refusal = [f"{rf.id} {rf.finding.severity} finding is not verified (status {rf.finding.status})"
+                   for rf in unverified] + problems
         if refusal:
             raise ReportRefused(refusal)
-
-    safe_assets = [a for a in (_safe_asset(a) for a in assets) if a is not None]
-    safe_scans = [_safe_scan(s) for s in scans if isinstance(s, dict)]
-    meta = metadata_from(metadata)
-    label = _safe_text(group_label, 200)
     when = nz._fmt(generated_at or datetime.now(timezone.utc))
 
     banner = ""
     if mode == "draft":
         notes = []
-        if unvalidated:
-            notes.append(f"{len(unvalidated)} High/Critical finding(s) are not yet validated (SPEC §6)")
+        if unverified:
+            notes.append(f"{len(unverified)} High/Critical finding(s) are not yet verified (SPEC §6)")
         if problems:
-            notes.append(f"{len(problems)} stored value(s) failed the sanitizing check and were redacted here")
+            notes.append(f"{len(problems)} stored value(s) failed the sanitizing check and were redacted "
+                         f"or left out here")
         banner = ('<div class="draft"><strong>INTERNAL DRAFT — not for customer delivery.</strong> '
                   + e("; ".join(notes) + "." if notes else "Produce the customer report with --final.") + "</div>")
 
@@ -678,19 +756,31 @@ def render_report(findings: Iterable[Finding], *, layout: str = "host", mode: st
 
 # --- Writing --------------------------------------------------------------------------------------------
 
+def _no_symlink(directory: Path) -> None:
+    if os.path.realpath(directory) != os.path.normpath(directory):
+        raise ValueError(f"{directory}: the output folder path contains a symlink")
+
+
 def _trusted_dir(path: Path) -> int:
     """Open the output directory safely and return its descriptor.
 
-    Refused: ".." in the path, any symlink in the directory path, a directory owned by someone
-    else or writable by group/others. A missing directory is created owner-only (0700).
+    Refused BEFORE anything is created: ".." in the path, or a symlink anywhere in the existing part
+    of the folder path. Only then is a missing folder created owner-only (0700). The final folder
+    must be owned by the current user and not writable by group/others.
+    Example: out = "scans/link/new/r.html" where "link" is a symlink -> refused, "new" never created.
     """
     if ".." in path.parts:
         raise ValueError(f"{path}: '..' is not allowed in the output path")
-    directory = path.parent.absolute()
-    if not directory.exists():
+    directory = Path(os.path.normpath(path.parent.absolute()))
+    existing = directory
+    while not existing.exists() and not existing.is_symlink():
+        existing = existing.parent
+    _no_symlink(existing)
+    if not existing.is_dir():
+        raise ValueError(f"{existing}: not a folder")
+    if existing != directory:
         directory.mkdir(mode=0o700, parents=True)
-    if os.path.realpath(directory) != os.path.normpath(directory):
-        raise ValueError(f"{directory}: the output folder path contains a symlink")
+    _no_symlink(directory)
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
     st = os.fstat(fd)
     if st.st_uid != os.getuid() or st.st_mode & 0o022:

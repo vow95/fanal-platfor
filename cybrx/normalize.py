@@ -128,6 +128,8 @@ class Asset:
 
 
 _PROTOCOLS = ("tcp", "udp", "sctp")
+# Transports nmap reports for a port (<port protocol="...">). Example: "tcp" ok; "key=XYZ" dropped.
+NMAP_PROTOCOLS = ("tcp", "udp", "sctp", "ip")
 
 
 def _proto(protocol: str | None) -> str | None:
@@ -522,7 +524,7 @@ def _rule_for(service) -> _ServiceRule | None:
 
 
 def _asset_service(s) -> ServiceInfo:
-    return ServiceInfo(s.port, clean(s.protocol, 8), redact_text(s.name, 64), redact_text(s.product, 100),
+    return ServiceInfo(s.port, s.protocol, redact_text(s.name, 64), redact_text(s.product, 100),
                        redact_text(s.version, 64))
 
 
@@ -541,7 +543,8 @@ def from_nmap(run: NmapRun, observed_at: datetime | None = None) -> tuple[list[A
             continue
         bucket = services_by_host.setdefault(address, {})
         for s in host.open_services:
-            bucket.setdefault((s.port, s.protocol), s)
+            if s.protocol in NMAP_PROTOCOLS:                # anything else is not a transport: dropped
+                bucket.setdefault((s.port, s.protocol), s)
 
     assets: list[Asset] = []
     groups: dict[str, tuple[_ServiceRule, str, object, list[Evidence]]] = {}

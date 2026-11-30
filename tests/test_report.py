@@ -137,7 +137,7 @@ def test_draft_with_unvalidated_high_findings_is_allowed_and_marked(layout):
     (high,) = findings(result(severity="high"))
     html = rp.render_report([high], layout=layout)
     assert "INTERNAL DRAFT — not for customer delivery." in html
-    assert "1 High/Critical finding(s) are not yet validated" in html
+    assert "1 High/Critical finding(s) are not yet verified" in html
 
 
 @pytest.mark.parametrize("layout", rp.LAYOUTS)
@@ -145,7 +145,7 @@ def test_customer_report_refuses_unvalidated_high_findings_in_any_layout(layout)
     (high, med) = findings(result(severity="critical"), result("m", port=23))
     with pytest.raises(rp.ReportRefused) as err:
         rp.render_report([high, med], layout=layout, mode="customer")
-    assert err.value.problems == ["FND-001 needs validation"]
+    assert err.value.problems == ["FND-001 critical finding is not verified (status open)"]
 
 
 @pytest.mark.parametrize("layout", rp.LAYOUTS)
@@ -562,7 +562,7 @@ def test_cli_final_is_refused_until_validated(lab_db, tmp_path, capsys):
     for layout in rp.LAYOUTS:
         assert rp.main(["--db", lab_db, "--group", "metasploitable", "--layout", layout, "--final",
                         "--out", str(out)]) == 3
-    assert not out.exists() and "needs validation" in capsys.readouterr().err
+    assert not out.exists() and "is not verified" in capsys.readouterr().err
     group = Group("lab", "metasploitable")
     with Store(lab_db) as db:
         for f in db.findings(group):
@@ -586,3 +586,227 @@ def test_cli_empty_group_gives_an_empty_report(tmp_path):
     out = tmp_path / "r.html"
     assert rp.main(["--db", str(db), "--group", "empty", "--out", str(out)]) == 0
     assert "No findings." in out.read_text()
+
+
+# === Round 2 review (R2-01 ... R2-07) =========================================================================
+
+def _verified_high():
+    (f,) = findings(result(severity="high"))
+    return validated(f)
+
+
+# --- R2-01: tool names are allow-listed -------------------------------------------------------------------
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+@pytest.mark.parametrize("bad", ["key=TOPSECRET", "nuclei password=TOPSECRET", "<b>x</b>", "", "NUCLEI", "nmap\n"])
+def test_tool_fields_are_allow_listed(layout, bad):
+    f = _verified_high()
+    tainted = [dataclasses.replace(f, tool=bad),
+               dataclasses.replace(f, evidence=(Evidence("ok", f"{H1}:80", bad, "2026-11-29T10:00:00Z"),))]
+    for t in tainted:
+        with pytest.raises(rp.ReportRefused) as err:
+            rp.render_report([t], layout=layout, mode="customer")
+        assert any(p.endswith("tool") for p in err.value.problems)
+        html = rp.render_report([t], layout=layout, expanded=True)            # draft: shown as "unknown"
+        assert LEAK not in html and "unknown" in html
+
+
+# --- R2-02: the customer gate trusts the status, not the flag ------------------------------------------------
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+@pytest.mark.parametrize("severity", ["high", "critical"])
+@pytest.mark.parametrize("status", ["open", "accepted-risk"])
+def test_unverified_high_findings_cannot_bypass_the_gate(layout, severity, status):
+    (f,) = findings(result(severity=severity))
+    sneaky = dataclasses.replace(f, needs_validation=False, status=status)
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([sneaky], layout=layout, mode="customer")
+    assert err.value.problems == [f"FND-001 {severity} finding is not verified (status {status})"]
+
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+def test_verified_high_finding_is_published(layout):
+    html = rp.render_report([_verified_high()], layout=layout, mode="customer")
+    assert "Customer report" in html and "FND-001" in html
+
+
+def test_medium_accepted_risk_does_not_need_verification():
+    (f,) = findings(result(severity="medium"))
+    assert "Accepted Risk" in rp.render_report([dataclasses.replace(f, status="accepted-risk")], mode="customer")
+
+
+def test_store_reopening_a_verified_finding_restores_validation(tmp_path):
+    group = Group("lab", "g")
+    (f,) = findings(result(severity="critical"))
+    with Store() as db:
+        db.save_findings(group, [f])
+        db.set_status(group, f.fingerprint, "verified")
+        assert db.findings(group)[0].needs_validation is False
+        db.set_status(group, f.fingerprint, "open")
+        (stored,) = db.findings(group)
+        assert stored.needs_validation is True and stored.status == "open"
+        with pytest.raises(rp.ReportRefused):
+            rp.render_report(db.findings(group), mode="customer")
+        db.set_status(group, f.fingerprint, "false-positive")
+        db.set_status(group, f.fingerprint, "accepted-risk")
+        assert db.findings(group)[0].needs_validation is True
+
+
+def test_store_status_error_does_not_echo_input():
+    group = Group("lab", "g")
+    (f,) = findings(result())
+    with Store() as db:
+        db.save_findings(group, [f])
+        with pytest.raises(ValueError) as err:
+            db.set_status(group, f.fingerprint, "TOPSECRET")
+    assert LEAK not in str(err.value)
+
+
+# --- R2-03: a customer report is never filtered -----------------------------------------------------------
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+@pytest.mark.parametrize("statuses", [("verified",), ("open",), ("verified", "accepted-risk"), ()])
+def test_filtered_customer_report_is_refused(layout, statuses):
+    (crit,) = findings(result(severity="critical"))
+    with pytest.raises(ValueError, match="always includes"):
+        rp.render_report([crit], layout=layout, mode="customer", include_statuses=statuses)
+
+
+@pytest.mark.parametrize("mode", rp.MODES)
+def test_unknown_include_status_is_rejected(mode):
+    with pytest.raises(ValueError, match="unknown status"):
+        rp.render_report([], mode=mode, include_statuses=("open", "hidden"))
+
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+def test_finding_with_unknown_status_blocks_customer_report_and_is_counted_in_draft(layout):
+    good = _verified_high()
+    odd = dataclasses.replace(findings(result("y", port=23))[0], status="archived")
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([good, odd], layout=layout, mode="customer")
+    assert "1 finding(s) with an unknown status" in err.value.problems
+    assert "failed the sanitizing check" in rp.render_report([good, odd], layout=layout)
+
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+def test_standard_customer_report_includes_and_counts_every_reportable_finding(layout):
+    a = _verified_high()
+    by_id = {f.rule_id: f for f in findings(result("b", port=23), result("c", port=24, severity="low"),
+                                            result("d", port=25), result("e", port=26))}
+    rows = [a, by_id["b"], by_id["c"], dataclasses.replace(by_id["d"], status="accepted-risk"),
+            dataclasses.replace(by_id["e"], status="fixed")]
+    html = rp.render_report(rows, layout=layout, mode="customer")
+    assert "4 finding(s) on 1 of 1 host(s) scanned" in html
+    assert re.search(r'risk-high"><div class="n">1<', html) and re.search(r'risk-medium"><div class="n">2<', html)
+    assert re.search(r'risk-low"><div class="n">1<', html)
+    assert len(set(re.findall(r'id="(FND-\d+)"', html))) == 4
+
+
+# --- R2-04: transport protocols are allow-listed ---------------------------------------------------------------
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+@pytest.mark.parametrize("proto", ["key=XYZTOPSECRET", "password=TOPSECRET", "tcp\x00", "TCP", "", "http"])
+def test_malformed_service_protocol_is_never_shown(layout, proto):
+    assets = [Asset("ip", H1, (ServiceInfo(80, proto, "http", "Apache", "2.2"),
+                               ServiceInfo(22, "tcp", "ssh", "OpenSSH", "9.6")))]
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([], layout=layout, mode="customer", assets=assets)
+    assert err.value.problems == [f"{H1} service"]
+    html = rp.render_report([], layout="host", assets=assets)
+    assert LEAK not in html and "XYZ" not in html and "22/tcp ssh" in html and "80/" not in html
+
+
+def test_normalizer_drops_services_with_unknown_protocol():
+    xml = (f'<?xml version="1.0"?><nmaprun><host><status state="up"/><address addr="{H1}" addrtype="ipv4"/>'
+           '<ports><port protocol="key=XYZ" portid="80"><state state="open"/><service name="http" method="probed"/>'
+           '</port><port protocol="tcp" portid="22"><state state="open"/><service name="ssh" method="probed"/>'
+           '</port></ports></host><runstats><hosts up="1" down="0" total="1"/></runstats></nmaprun>').encode()
+    (asset,), _ = from_nmap(nmap_runner.parse(xml), WHEN)
+    assert [(s.port, s.protocol) for s in asset.services] == [(22, "tcp")]
+
+
+def test_service_text_that_fails_redaction_blocks_customer_report():
+    assets = [Asset("ip", H1, (ServiceInfo(80, "tcp", "http", "Apache password=TOPSECRET", "2.2"),))]
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([], mode="customer", assets=assets)
+    assert err.value.problems == [f"{H1} service product"]
+
+
+# --- R2-05 / R2-06: metadata ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("invalid", [("key=TOPSECRET",), ("depth", "Bearer TOPSECRET"), "TOPSECRET", None])
+def test_metadata_diagnostics_never_show_raw_strings(invalid):
+    meta = rp.ReportMetadata(invalid=invalid)
+    checked = rp.metadata_from(meta)
+    assert set(checked.invalid) <= set(rp._META_FIELDS) | {"metadata"}
+    html = rp.render_report([], metadata=meta)
+    assert LEAK not in html
+    with pytest.raises(rp.ReportRefused):
+        rp.render_report([], mode="customer", metadata=meta)
+
+
+@pytest.mark.parametrize("data, field", [
+    ({"tool_versions": 42}, "tool_versions"), ({"scope_allow": 42}, "scope_allow"),
+    ({"scope_deny": "10.0.0.1"}, "scope_deny"), ({"tool_versions": {"nmap": "7.99"}}, "tool_versions"),
+    ({"tool_versions": [["nmap", "7.99", "x"]]}, "tool_versions"), ({"tool_versions": [None]}, "tool_versions"),
+    ({"tool_versions": [["evil", "1.0"]]}, "tool_versions"), ({"depth": ["standard"]}, "depth"),
+    ({"speed": None, "depth": 3}, "depth"), ({"scope_allow": [None, 5, {"a": 1}]}, "scope_allow"),
+    ({"scope_allow": ["10.0.0.1"] * 101}, "scope_allow"), ({"authorised_by": "x" * 101}, "authorised_by"),
+    ({"authorised_by": ["A"]}, "authorised_by"), ({"authorised_at": 1234}, "authorised_at"),
+])
+def test_malformed_metadata_never_crashes(data, field):
+    meta = rp.metadata_from(data)
+    assert field in meta.invalid
+    assert "rejected as invalid" in rp.render_report([], metadata=data)
+    with pytest.raises(rp.ReportRefused):
+        rp.render_report([], mode="customer", metadata=data)
+
+
+@pytest.mark.parametrize("data", [42, "x", [1, 2], ("a",)])
+def test_metadata_that_is_not_a_mapping_is_rejected(data):
+    assert rp.metadata_from(data).invalid == ("metadata",)
+
+
+def test_valid_metadata_object_is_accepted_in_customer_mode():
+    meta = rp.ReportMetadata(tool_versions=(("nmap", "7.99"),), depth="standard", speed="normal",
+                             scope_allow=("192.168.56.0/24",))
+    html = rp.render_report([_verified_high()], mode="customer", metadata=meta)
+    assert "nmap 7.99" in html and "rejected" not in html
+
+
+# --- R2-07: nothing is created through a symlinked parent ---------------------------------------------------------
+
+def test_symlinked_parent_creates_nothing(tmp_path):
+    os.chmod(tmp_path, 0o700)
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    (tmp_path / "link").symlink_to(real)
+    with pytest.raises(ValueError, match="symlink"):
+        rp.write_report(tmp_path / "link" / "new" / "deeper" / "r.html", "x")
+    assert list(real.iterdir()) == []
+
+
+def test_file_in_the_folder_path_is_refused(tmp_path):
+    os.chmod(tmp_path, 0o700)
+    (tmp_path / "afile").write_text("x")
+    with pytest.raises(ValueError):
+        rp.write_report(tmp_path / "afile" / "r.html", "x")
+
+
+def test_new_nested_folders_are_created_owner_only(tmp_path):
+    os.chmod(tmp_path, 0o700)
+    path = rp.write_report(tmp_path / "a" / "b" / "r.html", "x")
+    assert stat.S_IMODE(os.stat(path.parent).st_mode) == 0o700 and path.read_text() == "x"
+
+
+# --- Scan records ------------------------------------------------------------------------------------------
+
+def test_bad_scan_records_block_customer_report_and_are_not_shown():
+    scans = [{"started_at": "2026-11-29T10:00:00Z", "finished_at": "2026-11-29T10:30:00Z",
+              "tools": '["nmap", "key=TOPSECRET"]', "targets": '["10.0.0.1", "token=TOPSECRET"]',
+              "stopped_reason": "Bearer TOPSECRET"}]
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([], mode="customer", scans=scans)
+    assert {"scan tool", "scan target", "scan stopped_reason"} <= set(err.value.problems)
+    html = rp.render_report([], scans=scans)
+    assert LEAK not in html and "10.0.0.1" in html

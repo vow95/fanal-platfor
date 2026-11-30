@@ -322,13 +322,23 @@ class Store:
              needs_validation, f.first_seen, f.last_seen, scan_id, row["id"]))
 
     def set_status(self, group: Group, fingerprint: str, status: str) -> None:
-        """Record a person's decision, e.g. after validation: set_status(g, fp, "verified")."""
+        """Record a person's decision, e.g. after validation: set_status(g, fp, "verified").
+
+        Validation state follows the status (SPEC §6):
+        - "verified" / "false-positive": re-checked by a person -> needs_validation = 0;
+        - leaving "verified" or "false-positive" for any other status -> needs_validation = 1 again
+          (example: verified -> open means the earlier check no longer stands);
+        - otherwise the flag is kept.
+        """
         if status not in STATUSES:
-            raise ValueError(f"invalid status {status!r}")
+            raise ValueError("invalid status")
         with self._tx():
             cur = self._db.execute(
-                "UPDATE findings SET status = ?, needs_validation = CASE WHEN ? IN ('verified', 'false-positive') "
-                "THEN 0 ELSE needs_validation END WHERE customer = ? AND group_name = ? AND fingerprint = ?",
+                "UPDATE findings SET needs_validation = CASE "
+                "WHEN ? IN ('verified', 'false-positive') THEN 0 "
+                "WHEN status IN ('verified', 'false-positive') THEN 1 "
+                "ELSE needs_validation END, status = ? "
+                "WHERE customer = ? AND group_name = ? AND fingerprint = ?",
                 (status, status, group.customer, group.name, fingerprint))
             if cur.rowcount != 1:
                 raise KeyError("no such finding in this group")

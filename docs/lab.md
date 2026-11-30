@@ -73,7 +73,8 @@ python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout host 
 python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout vuln --out scans/reports/vuln.html
 ```
 - Default: **internal draft**, always marked "INTERNAL DRAFT — not for customer delivery".
-- `--final`: the **customer report**. Refused (exit code 3, nothing written) while any High/Critical finding
-  needs validation or any stored value fails the sanitizing check. Validate first: status `verified` or
-  `false-positive` (`Store.set_status`; a CLI for it comes with task 1.7).
+- `--final`: the **customer report**, always complete (no status filter). Refused (exit code 3, nothing written)
+  while any High/Critical finding is not in status `verified` (accepted-risk is not a verification), or any stored
+  value fails the report's checks. Validate first: status `verified` or `false-positive` (`Store.set_status`;
+  a CLI for it comes with task 1.7). Moving a finding out of `verified` makes it need validation again.
 - `--print`: every finding, proof and reference open, for printing / PDF.
