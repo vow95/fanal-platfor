@@ -136,6 +136,20 @@ def _cap(text: str, limit: int) -> str:
 _LEVELS = ("low", "medium", "high")
 
 
+def _ip_text(value: Any) -> str | None:
+    """An IP address given as TEXT, normalised; anything else -> None.
+
+    ipaddress.ip_address() also accepts ints, bools and packed bytes (1234 -> "0.0.4.210", True -> "0.0.0.1"),
+    so the type is checked first. Examples: "192.168.56.104" -> same; "fe80::1" -> same; 1234, True, b"..." -> None.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return None
+
+
 def _seq(value: Any, limit: int, problems: list[str], where: str) -> list:
     """A tuple/list of at most `limit` items. None or any other type -> [] and a problem."""
     if not isinstance(value, (tuple, list)):
@@ -147,8 +161,22 @@ def _seq(value: Any, limit: int, problems: list[str], where: str) -> list:
     return list(value)
 
 
+def parse_utc(value: Any) -> datetime | None:
+    """A real UTC time in the documented form "YYYY-MM-DDTHH:MM:SSZ", else None.
+
+    Examples: "2028-02-29T12:00:00Z" -> datetime; "2026-02-29T12:00:00Z" (not a leap year),
+    "2026-99-99T99:99:99Z", "2026-11-29 12:00:00", 1234 -> None.
+    """
+    if not isinstance(value, str) or not _TIME_RE.fullmatch(value):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 def _time(value: Any, problems: list[str], where: str) -> str:
-    if isinstance(value, str) and _TIME_RE.fullmatch(value):
+    if parse_utc(value) is not None:
         return value
     problems.append(where)
     return "unknown time"
@@ -168,9 +196,8 @@ def _safe_finding(f: Finding) -> tuple[Finding, list[str]]:
     one = lambda t: redact_text(t, _BIG)                                      # noqa: E731
     multi = lambda t: redact_text(t, _BIG, multiline=True)                    # noqa: E731
     url = lambda t: sanitize_url(t, _BIG)                                     # noqa: E731
-    try:
-        asset = str(ipaddress.ip_address(f.asset))
-    except (TypeError, ValueError):
+    asset = _ip_text(f.asset)
+    if asset is None:
         asset, _ = "[invalid asset]", p.append("asset")
     rule_id = f.rule_id if isinstance(f.rule_id, str) and _TEMPLATE_ID_RE.match(f.rule_id) else None
     if rule_id is None:
@@ -241,6 +268,9 @@ def _safe_finding(f: Finding) -> tuple[Finding, list[str]]:
         evidence=tuple(evidence), references=tuple(r for r in refs if r),
         first_seen=_time(f.first_seen, p, "first_seen"), last_seen=_time(f.last_seen, p, "last_seen"),
     )
+    first, last = parse_utc(f.first_seen), parse_utc(f.last_seen)
+    if first and last and first > last:
+        p.append("first_seen after last_seen")
     return safe, sorted(set(p))
 
 
@@ -251,10 +281,9 @@ def _safe_text(value: object, limit: int = 200) -> str:
 def _safe_asset(a: Asset, problems: list[str]) -> Asset | None:
     """A scanned host for the report. Services with an unknown transport are dropped (never shown);
     names/products/versions are re-checked with the sanitizer. Problems name fields, never values."""
-    try:
-        value = str(ipaddress.ip_address(a.value))
-    except (TypeError, ValueError):
-        problems.append("asset address")
+    value = _ip_text(a.value)
+    if value is None:
+        problems.append("asset address")                 # left out: no address is ever invented
         return None
     services = []
     if not isinstance(a.services, (tuple, list)):
@@ -305,7 +334,7 @@ def _safe_scan(s: dict, problems: list[str]) -> dict:
     """A scan record for the appendix: times validated, tools allow-listed, targets must be IPs/CIDRs."""
     def t(key):
         v = s.get(key)
-        if v is not None and not (isinstance(v, str) and _TIME_RE.fullmatch(v)):
+        if v is not None and parse_utc(v) is None:
             problems.append(f"scan {key}")
             return None
         return v
@@ -320,7 +349,10 @@ def _safe_scan(s: dict, problems: list[str]) -> dict:
     if reason is not None and not (isinstance(reason, str) and re.fullmatch(r"[a-z_ -]{1,40}", reason)):
         problems.append("scan stopped_reason")
         reason = "unknown"
-    return {"started_at": t("started_at"), "finished_at": t("finished_at"), "tools": tools, "targets": targets,
+    started, finished = t("started_at"), t("finished_at")
+    if started and finished and parse_utc(started) > parse_utc(finished):
+        problems.append("scan started_at after finished_at")
+    return {"started_at": started, "finished_at": finished, "tools": tools, "targets": targets,
             "stopped_reason": reason}
 
 
@@ -433,10 +465,14 @@ def metadata_from(data: Any) -> ReportMetadata:
     for key in ("scope_starts_at", "scope_ends_at", "authorised_at"):
         v = data.get(key)
         if v is not None:
-            if isinstance(v, str) and _TIME_RE.fullmatch(v):
+            if parse_utc(v) is not None:
                 out[key] = v
             else:
                 bad.append(key)
+    if "scope_starts_at" in out and "scope_ends_at" in out and \
+            parse_utc(out["scope_starts_at"]) > parse_utc(out["scope_ends_at"]):
+        bad.append("scope_ends_at")                          # window ends before it starts
+        del out["scope_ends_at"]
     v = data.get("authorised_by")
     if v is not None:
         if isinstance(v, str) and re.fullmatch(r"[A-Za-z][A-Za-z .'-]{0,99}", v) and redact_text(v, _BIG) == v:
@@ -866,11 +902,14 @@ def _no_symlink(directory: Path) -> None:
 
 
 def _trusted_dir(path: Path) -> int:
-    """Open the output directory safely and return its descriptor.
+    """Open the output directory without following any symlink and return its descriptor.
 
-    Refused BEFORE anything is created: ".." in the path, or a symlink anywhere in the existing part
-    of the folder path. Only then is a missing folder created owner-only (0700). The final folder
-    must be owned by the current user and not writable by group/others.
+    Refused first: ".." in the path. A pre-check (_no_symlink) gives a clear message for the common
+    case. The real protection is the walk that follows: every component, from "/", is opened with
+    O_NOFOLLOW | O_DIRECTORY relative to its already-opened parent (dir_fd), and a missing component
+    is created (0700) relative to that same verified parent. A component swapped for a symlink at
+    any moment makes the open fail (ELOOP/ENOTDIR), so the write can never be redirected.
+    The final folder must be owned by the current user and not writable by group/others.
     Example: out = "scans/link/new/r.html" where "link" is a symlink -> refused, "new" never created.
     """
     if ".." in path.parts:
@@ -882,14 +921,27 @@ def _trusted_dir(path: Path) -> int:
     _no_symlink(existing)
     if not existing.is_dir():
         raise ValueError(f"{existing}: not a folder")
-    if existing != directory:
-        directory.mkdir(mode=0o700, parents=True)
-    _no_symlink(directory)
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
-    st = os.fstat(fd)
-    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+    _no_symlink(directory if directory.exists() else existing)
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(directory.anchor or "/", flags)
+    try:
+        for part in directory.parts[1:]:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+            except OSError:
+                raise ValueError(f"{directory}: the output folder path contains a symlink or a non-folder") from None
+            os.close(fd)
+            fd = child
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise ValueError(f"{directory}: output folder must be yours and not writable by others (chmod 700)")
+    except BaseException:
         os.close(fd)
-        raise ValueError(f"{directory}: output folder must be yours and not writable by others (chmod 700)")
+        raise
     return fd
 
 

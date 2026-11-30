@@ -1000,3 +1000,184 @@ def test_cli_refused_final_does_not_replace_an_existing_report(lab_db, tmp_path,
     assert out.read_text() == "previous report"
     assert [p.name for p in out.parent.iterdir()] == ["final.html"]
     assert "REFUSED" in capsys.readouterr().err
+
+
+# === Round 4 review (R4-01 ... R4-03) =========================================================================
+
+# --- R4-01: descriptor-relative traversal, no check/use race ----------------------------------------------------
+
+def _two_trees(tmp_path):
+    os.chmod(tmp_path, 0o700)
+    for root in ("trusted", "elsewhere"):
+        (tmp_path / root / "a" / "b").mkdir(parents=True, mode=0o700)
+    return tmp_path / "trusted", tmp_path / "elsewhere"
+
+
+@pytest.mark.parametrize("swap", ["trusted", "trusted/a", "trusted/a/b"])
+def test_parent_swapped_after_the_checks_is_never_followed(tmp_path, monkeypatch, swap):
+    trusted, elsewhere = _two_trees(tmp_path)
+    original, calls = rp._no_symlink, [0]
+
+    def swap_after_checks(path):
+        original(path)
+        calls[0] += 1
+        if calls[0] == 2:                                           # after both pre-checks, before the walk
+            victim = tmp_path / swap
+            victim.rename(tmp_path / f"old-{calls[0]}")
+            victim.symlink_to(elsewhere / Path(swap).relative_to("trusted"), target_is_directory=True)
+    monkeypatch.setattr(rp, "_no_symlink", swap_after_checks)
+    with pytest.raises((ValueError, OSError)):
+        rp.write_report(trusted / "a" / "b" / "report.html", "confidential")
+    assert not any(elsewhere.rglob("report.html")) and not any(elsewhere.rglob(".report.html.*"))
+
+
+def test_folder_swapped_right_after_the_writer_creates_it_is_never_followed(tmp_path, monkeypatch):
+    os.chmod(tmp_path, 0o700)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    real_mkdir = os.mkdir
+
+    def mkdir_then_swap(name, mode=0o777, *, dir_fd=None):
+        real_mkdir(name, mode, dir_fd=dir_fd)
+        if name == "new":
+            os.rename(name, "new-moved", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.symlink(str(elsewhere), name, dir_fd=dir_fd)
+    monkeypatch.setattr(rp.os, "mkdir", mkdir_then_swap)
+    with pytest.raises(OSError):
+        rp.write_report(tmp_path / "new" / "report.html", "confidential")
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_ordinary_replacement_still_works(tmp_path):
+    os.chmod(tmp_path, 0o700)
+    path = tmp_path / "deep" / "er" / "r.html"
+    rp.write_report(path, "one")
+    rp.write_report(path, "two")
+    assert path.read_text() == "two" and stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(path.parent).st_mode) == 0o700
+
+
+# --- R4-02: addresses must be text ------------------------------------------------------------------------------
+
+NOT_TEXT = [1234, True, False, 0, b"\xc0\xa8\x38\x65", b"\x00" * 16, 3.5, None, ["192.168.56.104"]]
+
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+@pytest.mark.parametrize("value", NOT_TEXT + ["not-an-ip", "192.168.56.999", ""])
+def test_finding_asset_must_be_an_address_string(layout, value):
+    f = dataclasses.replace(_ok(), asset=value)
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([f], layout=layout, mode="customer")
+    assert "FND-001 asset" in err.value.problems
+    html = rp.render_report([f], layout=layout)
+    assert "0.0.4.210" not in html and "0.0.0.1" not in html and "192.168.56.101" not in html
+
+
+@pytest.mark.parametrize("value", NOT_TEXT)
+def test_inventory_address_must_be_a_string_and_is_never_invented(value):
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([_ok()], mode="customer", assets=[Asset("ip", value, ())])
+    assert "asset address" in err.value.problems
+    html = rp.render_report([_ok()], assets=[Asset("ip", value, ())])
+    assert "0.0.4.210" not in html and "192.168.56.101" not in html and "1 of 1 host(s)" in html
+
+
+@pytest.mark.parametrize("value", ["192.168.56.104", "fe80::1", "2001:db8::1"])
+def test_valid_address_strings_pass(value):
+    f = dataclasses.replace(_ok(), asset=value)
+    assert "Customer report" in rp.render_report([f], mode="customer", assets=[Asset("ip", value, ())])
+
+
+# --- R4-03: real UTC times, in order ----------------------------------------------------------------------------
+
+BAD_TIMES = ["2026-99-99T99:99:99Z", "2026-13-01T00:00:00Z", "2026-02-30T00:00:00Z", "2026-02-29T00:00:00Z",
+             "2026-04-31T00:00:00Z", "2026-11-29T24:00:00Z", "2026-11-29T12:60:00Z", "2026-11-29T12:00:60Z",
+             "2026-11-29T12:00:00", "2026-11-29 12:00:00Z", "2026-11-29T12:00:00+00:00", "", None, 1234]
+
+
+@pytest.mark.parametrize("value", BAD_TIMES)
+def test_parse_utc_rejects_impossible_or_wrong_format_times(value):
+    assert rp.parse_utc(value) is None
+
+
+@pytest.mark.parametrize("value", ["2028-02-29T12:00:00Z", "2000-02-29T00:00:00Z", "2026-12-31T23:59:59Z"])
+def test_parse_utc_accepts_real_times_including_leap_days(value):
+    assert rp.parse_utc(value) is not None
+
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+@pytest.mark.parametrize("field", ["first_seen", "last_seen"])
+@pytest.mark.parametrize("value", BAD_TIMES[:8])
+def test_impossible_finding_times_refuse_customer_report(layout, field, value):
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([dataclasses.replace(_ok(), **{field: value})], layout=layout, mode="customer")
+    assert f"FND-001 {field}" in err.value.problems
+
+
+def test_impossible_evidence_time_refuses_customer_report():
+    f = dataclasses.replace(_ok(), evidence=(Evidence("p", f"{H1}:80", "nuclei", "2026-02-30T00:00:00Z"),))
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([f], mode="customer")
+    assert "FND-001 evidence time" in err.value.problems
+
+
+@pytest.mark.parametrize("layout", rp.LAYOUTS)
+def test_first_seen_after_last_seen_is_refused_and_flagged(layout):
+    f = dataclasses.replace(_ok(), first_seen="2026-11-30T12:00:00Z", last_seen="2026-11-29T12:00:00Z")
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([f], layout=layout, mode="customer")
+    assert "FND-001 first_seen after last_seen" in err.value.problems
+    assert "failed the sanitizing check" in rp.render_report([f], layout=layout)
+
+
+def test_equal_first_and_last_seen_pass():
+    f = dataclasses.replace(_ok(), first_seen="2026-11-29T12:00:00Z", last_seen="2026-11-29T12:00:00Z")
+    assert "Customer report" in rp.render_report([f], mode="customer")
+
+
+@pytest.mark.parametrize("start, finish, problem", [
+    ("2026-11-30T12:00:00Z", "2026-11-29T12:00:00Z", "scan started_at after finished_at"),
+    ("2026-02-30T00:00:00Z", None, "scan started_at"), (None, "2026-99-01T00:00:00Z", "scan finished_at"),
+])
+def test_bad_scan_times_refuse_customer_report(start, finish, problem):
+    scan = {**GOOD_SCAN, "started_at": start, "finished_at": finish}
+    with pytest.raises(rp.ReportRefused) as err:
+        rp.render_report([_ok()], mode="customer", scans=[scan])
+    assert problem in err.value.problems
+
+
+def test_scan_without_finish_time_is_fine():
+    scan = {**GOOD_SCAN, "finished_at": None}
+    assert "Customer report" in rp.render_report([_ok()], mode="customer", scans=[scan])
+
+
+@pytest.mark.parametrize("meta, field", [
+    ({"authorised_at": "2026-02-30T00:00:00Z"}, "authorised_at"),
+    ({"scope_starts_at": "2026-13-01T00:00:00Z"}, "scope_starts_at"),
+    ({"scope_starts_at": "2026-11-30T00:00:00Z", "scope_ends_at": "2026-11-29T00:00:00Z"}, "scope_ends_at"),
+])
+def test_bad_metadata_times_are_rejected(meta, field):
+    assert field in rp.metadata_from(meta).invalid
+    with pytest.raises(rp.ReportRefused):
+        rp.render_report([_ok()], mode="customer", metadata=meta)
+
+
+def test_lab_fixture_times_still_pass():
+    found, assets = lab()
+    for f in found:
+        assert rp._safe_finding(f)[1] == [], f.rule_id
+
+
+# --- Layout equivalence (own adversarial check) -----------------------------------------------------------------
+
+def test_both_layouts_carry_the_same_finding_content():
+    rows = findings(result(host=H1, description="Version A", cve=("CVE-2026-0001",), references=("https://a.example/x",),
+                           meta=(("username", "admin"), ("password", "secret1"))),
+                    result(host=H2, description="Version B", cve=("CVE-2026-0002",)),
+                    result("other", host=H2, port=23, severity="high", remediation="Disable telnet"))
+    texts = {}
+    for layout in rp.LAYOUTS:
+        html = rp.render_report(rows, layout=layout, expanded=True)
+        texts[layout] = {t for t in ("Version A", "Version B", "CVE-2026-0001", "CVE-2026-0002", "https://a.example/x",
+                                     "admin / s*****", "Disable telnet", "FND-001", "FND-002", "FND-003") if t in html}
+    assert texts["host"] == texts["vuln"] and len(texts["host"]) == 10
