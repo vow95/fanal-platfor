@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import os
 import sqlite3
 import stat
@@ -282,19 +283,32 @@ def test_unknown_tool_versions_are_not_invented(lab):
     assert meta["tool_versions"] == [["nmap", "7.99"]]          # nmap from its own XML; nuclei unknown
 
 
-def test_tool_versions_are_parsed_from_the_tools():
+def test_tool_versions_are_asked_through_the_runners():
     def fake_run(cmd, **kwargs):
         if "--version" in cmd:
             return subprocess.CompletedProcess(cmd, 0, "Nmap version 7.99 ( https://nmap.org )\n", "")
         return subprocess.CompletedProcess(cmd, 0, "", "[INF] Nuclei Engine Version: v3.11.1\n"
                                                        "[INF] Nuclei Templates Version: v10.5.3\n")
-    assert cli.tool_versions(fake_run) == {"nmap": "7.99", "nuclei": "3.11.1", "nuclei_templates": "10.5.3"}
+    assert nmap_runner.tool_version(fake_run) == "7.99"
+    assert nuclei_runner.tool_versions(fake_run) == {"nuclei": "3.11.1", "nuclei_templates": "10.5.3"}
 
     def broken(cmd, **kwargs):
         if "--version" in cmd:
             raise FileNotFoundError("nmap")
         return subprocess.CompletedProcess(cmd, 0, "Nuclei Engine Version: <script>", "")
-    assert cli.tool_versions(broken) == {"nmap": None, "nuclei": None, "nuclei_templates": None}
+    assert nmap_runner.tool_version(broken) is None
+    assert nuclei_runner.tool_versions(broken) == {"nuclei": None, "nuclei_templates": None}
+
+    def timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, 15)
+    assert nmap_runner.tool_version(timeout) is None
+
+
+def test_no_subprocess_outside_the_runners():
+    root = Path(__file__).parent.parent / "cybrx"
+    imports = re.compile(r"^\s*(import subprocess|from subprocess import|import os\b.*system)", re.M)
+    users = sorted(str(p.relative_to(root)) for p in root.rglob("*.py") if imports.search(p.read_text()))
+    assert users == ["runners/common.py", "runners/nmap_runner.py", "runners/nuclei_runner.py"]
 
 
 # --- Validation workflow: findings, set-status, customer report -------------------------------------------------

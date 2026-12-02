@@ -153,6 +153,24 @@ def nuclei_targets(allowed: Iterable[Decision]) -> tuple[list[str], list[Decisio
     return select_addresses(allowed, accept_urls=True)
 
 
+_VERSION_RE = re.compile(r"v?[0-9][0-9A-Za-z.+-]{0,29}")
+
+
+def tool_versions(run: Callable[..., Any] = subprocess.run) -> dict[str, str | None]:
+    """Installed nuclei engine and templates versions, e.g. {"nuclei": "3.11.1", "nuclei_templates": "10.5.3"};
+    None where unknown (never guessed). Runs `nuclei -version -duc` (no update check)."""
+    found: dict[str, str | None] = {"nuclei": None, "nuclei_templates": None}
+    try:
+        out = run([config.NUCLEI_BINARY, "-version", "-duc"], capture_output=True, text=True, timeout=15, check=False)
+        text = f"{out.stdout or ''}\n{out.stderr or ''}"
+    except (OSError, subprocess.SubprocessError):
+        return found
+    for key, pattern in (("nuclei", r"Nuclei Engine Version:\s*(\S+)"),
+                         ("nuclei_templates", r"Nuclei Templates Version:\s*(\S+)")):
+        m = re.search(pattern, text)
+        found[key] = m.group(1).lstrip("v") if m and _VERSION_RE.fullmatch(m.group(1)) else None
+    return found
+
 def build_command(targets_file: Path, options: NucleiOptions, output_path: Path) -> list[str]:
     """Build the nuclei command as a list (never a shell string). Targets come from a file."""
     cmd = [

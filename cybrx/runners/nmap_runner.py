@@ -158,6 +158,19 @@ def nmap_targets(allowed: Iterable[Decision]) -> tuple[list[str], list[Decision]
     return select_addresses(allowed, accept_urls=False)
 
 
+_VERSION_RE = re.compile(r"v?[0-9][0-9A-Za-z.+-]{0,29}")
+
+
+def tool_version(run: Callable[..., Any] = subprocess.run) -> str | None:
+    """The installed nmap version, e.g. "7.99"; None if unknown (never guessed). Runs `nmap --version`."""
+    try:
+        out = run([config.NMAP_BINARY, "--version"], capture_output=True, text=True, timeout=15, check=False)
+        text = f"{out.stdout or ''}\n{out.stderr or ''}"
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"Nmap version\s+(\S+)", text)
+    return m.group(1).lstrip("v") if m and _VERSION_RE.fullmatch(m.group(1)) else None
+
 def build_command(addresses: list[str], options: NmapOptions, xml_path: Path) -> list[str]:
     """Build the nmap command as a list (never a shell string).
 

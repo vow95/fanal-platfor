@@ -21,7 +21,6 @@ import getpass
 import logging
 import re
 import sqlite3
-import subprocess
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -49,33 +48,12 @@ _MAX_TARGETS = 256
 
 # --- Tool versions (SBD-50, report appendix) ---------------------------------------------------------------
 
-def tool_versions(run: Callable[..., Any] = subprocess.run) -> dict[str, str | None]:
-    """Ask the installed tools for their versions. Unknown -> None (never guessed).
+def tool_versions() -> dict[str, str | None]:
+    """Installed tool versions, asked through the runners (CONVENTIONS §7: no subprocess outside them).
 
-    Example: {"nmap": "7.99", "nuclei": "3.11.1", "nuclei_templates": "10.5.3"}
+    Example: {"nmap": "7.99", "nuclei": "3.11.1", "nuclei_templates": "10.5.3"}; unknown -> None.
     """
-    found: dict[str, str | None] = {"nmap": None, "nuclei": None, "nuclei_templates": None}
-    checks = (
-        ("nmap", [config.NMAP_BINARY, "--version"], r"Nmap version\s+(\S+)"),
-        ("nuclei", [config.NUCLEI_BINARY, "-version", "-duc"], r"Nuclei Engine Version:\s*(\S+)"),
-        ("nuclei_templates", None, r"Nuclei Templates Version:\s*(\S+)"),
-    )
-    nuclei_text = ""
-    for name, cmd, pattern in checks:
-        if cmd is not None:
-            try:
-                out = run(cmd, capture_output=True, text=True, timeout=15, check=False)
-                text = f"{out.stdout or ''}\n{out.stderr or ''}"
-            except (OSError, subprocess.SubprocessError):
-                text = ""
-            if name == "nuclei":
-                nuclei_text = text
-        else:
-            text = nuclei_text
-        m = re.search(pattern, text)
-        if m and _VERSION_RE.fullmatch(m.group(1)):
-            found[name] = m.group(1).lstrip("v")
-    return found
+    return {"nmap": nmap_runner.tool_version(), **nuclei_runner.tool_versions()}
 
 
 # --- Dependencies (tests replace them) ------------------------------------------------------------------------
