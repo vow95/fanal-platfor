@@ -39,7 +39,8 @@ from cybrx import normalize as nz
 from cybrx import risk
 from cybrx.normalize import Asset, Evidence, Finding, ServiceInfo
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+# Version history: 1 = task 1.5; 2 = task 1.7 adds scans.metadata (JSON: profile, tool versions, scope).
 STATUSES = ("open", "fixed", "accepted-risk", "false-positive", "verified")
 # Statuses a person set on purpose; a re-scan must not undo them.
 _KEEP_STATUS = ("accepted-risk", "false-positive", "verified")
@@ -60,7 +61,8 @@ CREATE TABLE IF NOT EXISTS scans (
     targets        TEXT NOT NULL,              -- JSON list of scanned IPs/CIDRs
     started_at     TEXT NOT NULL,
     finished_at    TEXT,
-    stopped_reason TEXT
+    stopped_reason TEXT,
+    metadata       TEXT                        -- JSON for the report appendix (task 1.7), may be NULL
 );
 
 CREATE TABLE IF NOT EXISTS assets (
@@ -181,8 +183,19 @@ class Store:
         self._db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
                          (str(SCHEMA_VERSION),))
         version = self._db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+        if version == "1":
+            self._migrate_1_to_2()
+            version = "2"
         if version != str(SCHEMA_VERSION):
             raise ValueError(f"database schema {version} is not supported (expected {SCHEMA_VERSION})")
+
+    def _migrate_1_to_2(self) -> None:
+        """Add scans.metadata to a task-1.5 database. Existing rows keep NULL (shown as "Not recorded")."""
+        with self._tx():
+            columns = {r["name"] for r in self._db.execute("PRAGMA table_info(scans)")}
+            if "metadata" not in columns:
+                self._db.execute("ALTER TABLE scans ADD COLUMN metadata TEXT")
+            self._db.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
 
     def __enter__(self) -> "Store":
         return self
@@ -199,15 +212,39 @@ class Store:
     # --- scans ---------------------------------------------------------------------------------------
 
     def start_scan(self, group: Group, tools: Iterable[str], targets: Iterable[str],
-                   started_at: datetime | None = None) -> str:
-        """Record a scan and return its UUID."""
+                   started_at: datetime | None = None, metadata: dict | None = None) -> str:
+        """Record a scan and return its UUID.
+
+        metadata: facts for the report appendix (report.ReportMetadata fields), e.g.
+        {"depth": "standard", "speed": "normal", "tool_versions": [["nmap", "7.99"]], "scope_allow": [...]}.
+        It is validated again whenever a report is built.
+        """
         scan_id = str(uuid.uuid4())
         with self._tx():
             self._db.execute(
-                "INSERT INTO scans (id, customer, group_name, tools, targets, started_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO scans (id, customer, group_name, tools, targets, started_at, metadata) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (scan_id, group.customer, group.name, json.dumps(list(tools)), json.dumps(list(targets)),
-                 _iso(started_at or _utcnow())))
+                 _iso(started_at or _utcnow()), json.dumps(metadata) if metadata is not None else None))
         return scan_id
+
+    def latest_metadata(self, group: Group) -> dict | str | None:
+        """Metadata of the group's most recent finished scan that recorded any, else None.
+
+        Unreadable stored metadata is returned as the string "corrupt", which report.metadata_from()
+        rejects as invalid (so a customer report is refused instead of silently missing its appendix).
+        """
+        row = self._db.execute(
+            "SELECT metadata FROM scans WHERE customer = ? AND group_name = ? AND finished_at IS NOT NULL "
+            "AND metadata IS NOT NULL ORDER BY finished_at DESC, started_at DESC LIMIT 1",
+            (group.customer, group.name)).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["metadata"])
+        except ValueError:
+            return "corrupt"
+        return data if isinstance(data, dict) else "corrupt"
 
     def finish_scan(self, group: Group, scan_id: str, finished_at: datetime | None = None,
                     stopped_reason: str | None = None) -> None:
