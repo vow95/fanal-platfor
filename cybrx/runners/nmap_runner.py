@@ -37,7 +37,7 @@ from typing import Any, Callable, Iterable
 
 from cybrx import config
 from cybrx.sanitize import clean, redact_text
-from cybrx.runners.common import log_refused, save_raw, select_addresses, supervise, utcnow
+from cybrx.runners.common import bounded_run, log_refused, save_raw, select_addresses, supervise, utcnow
 from cybrx.scope import Decision, Resolver, Scope, check_targets, default_resolver
 
 logger = logging.getLogger("cybrx.nmap")
@@ -52,10 +52,12 @@ TIMINGS = ("T2", "T3", "T4")
 class NmapOptions:
     """The only knobs a caller can turn. No free-form nmap arguments exist on purpose.
 
-    ports: None = nmap's default top 1000 TCP ports, or e.g. "21,22,80-90".
+    ports: None = nmap's default top 1000 TCP ports, or e.g. "21,22,80-90" / "1-65535".
+    top_ports: the N most common ports instead (e.g. 100 for a quick scan); not with ports.
     """
 
     ports: str | None = None
+    top_ports: int | None = None
     timing: str = "T3"
     service_detection: bool = True
     host_timeout_minutes: int = 30
@@ -71,6 +73,12 @@ class NmapOptions:
                 lo, hi = int(low), int(high or low)
                 if not 1 <= lo <= hi <= 65535:
                     raise ValueError(f"invalid port range {part!r}")
+        if self.top_ports is not None:
+            if self.ports is not None:
+                raise ValueError("use ports or top_ports, not both")
+            if isinstance(self.top_ports, bool) or not isinstance(self.top_ports, int) \
+                    or not 1 <= self.top_ports <= 65535:
+                raise ValueError("top_ports must be 1-65535")
         if self.timing not in TIMINGS:
             raise ValueError(f"timing must be one of {TIMINGS}")
         if not 1 <= self.host_timeout_minutes <= 240:
@@ -150,6 +158,18 @@ def nmap_targets(allowed: Iterable[Decision]) -> tuple[list[str], list[Decision]
     return select_addresses(allowed, accept_urls=False)
 
 
+_VERSION_RE = re.compile(r"v?[0-9][0-9A-Za-z.+-]{0,29}")
+
+
+def tool_version(run: Callable[[list[str]], str | None] = bounded_run) -> str | None:
+    """The installed nmap version, e.g. "7.99"; None if unknown (never guessed). Runs `nmap --version`."""
+    text = run([config.NMAP_BINARY, "--version"])   # time- and output-limited (SBD-13)
+    if text is None:
+        return None
+    m = re.search(r"Nmap version\s+(\S+)", text)
+    return m.group(1).lstrip("v") if m and _VERSION_RE.fullmatch(m.group(1)) else None
+
+
 def build_command(addresses: list[str], options: NmapOptions, xml_path: Path) -> list[str]:
     """Build the nmap command as a list (never a shell string).
 
@@ -168,6 +188,8 @@ def build_command(addresses: list[str], options: NmapOptions, xml_path: Path) ->
         cmd.append("-sV")
     if options.ports:
         cmd += ["-p", options.ports]
+    elif options.top_ports:
+        cmd += ["--top-ports", str(options.top_ports)]
     cmd += ["-oX", str(xml_path)]
     return cmd + list(addresses)
 

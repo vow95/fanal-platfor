@@ -894,6 +894,35 @@ def render_report(findings: Iterable[Finding], *, layout: str = "host", mode: st
     )
 
 
+def customer_ready(scans: Iterable[dict], metadata: Any) -> list[str]:
+    """Why this group cannot get a customer report yet (empty list = ready). Task 1.7, R1-10.
+
+    A customer report presents a completed assessment, so it needs:
+    - at least one scan record, and the LATEST scan finished with no stopped reason (a partial or
+      failed run is not a completed assessment);
+    - recorded scan metadata with the authorised scope (allow-list, who authorised it, when) and the
+      scan profile.
+    Example: a group that was never scanned -> ["no completed scan for this group"].
+    """
+    scans = [s for s in scans if isinstance(s, dict)]
+    problems: list[str] = []
+    if not scans:
+        return ["no completed scan for this group"]
+    latest = max(scans, key=lambda s: (str(s.get("started_at") or ""), str(s.get("finished_at") or "")))
+    if not latest.get("finished_at"):
+        problems.append("the latest scan did not finish")
+    elif latest.get("stopped_reason"):
+        problems.append("the latest scan was incomplete (partial results)")
+    meta = metadata_from(metadata)
+    if meta.invalid:
+        problems.append("scan metadata invalid: " + ", ".join(meta.invalid))
+    if not meta.scope_allow or not meta.authorised_by or not meta.authorised_at:
+        problems.append("authorised scope not recorded for this group")
+    if not meta.depth or not meta.speed:
+        problems.append("scan profile not recorded for this group")
+    return problems
+
+
 # --- Writing --------------------------------------------------------------------------------------------
 
 def _no_symlink(directory: Path) -> None:
@@ -938,7 +967,8 @@ def _trusted_dir(path: Path) -> int:
             fd = child
         st = os.fstat(fd)
         if st.st_uid != os.getuid() or st.st_mode & 0o022:
-            raise ValueError(f"{directory}: output folder must be yours and not writable by others (chmod 700)")
+            raise ValueError(f"{directory}: output folder must be yours and not writable by others, because it holds "
+                         f"scan data; run: chmod 700 {directory}")
     except BaseException:
         os.close(fd)
         raise
@@ -995,11 +1025,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--customer", default="lab")
     ap.add_argument("--group", required=True)
     ap.add_argument("--layout", choices=LAYOUTS, default="host")
-    ap.add_argument("--final", action="store_true", help="customer report: refused while High/Critical need validation")
+    ap.add_argument("--final", action="store_true",
+                    help="not here: customer reports are built with `python -m cybrx report --final` (audited)")
     ap.add_argument("--print", dest="expanded", action="store_true",
                     help="print/PDF mode: every finding, proof and reference open")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
+    if args.final:
+        # Customer exports must be audited (SBD-50, task 1.7 R1-02/R1-10): only the audited CLI makes them.
+        print("REFUSED: customer reports are built with `python -m cybrx report --final`, which checks the scan "
+              "history and records the export in the audit log. This command builds internal drafts only.",
+              file=sys.stderr)
+        return 3
     try:
         if not Path(args.db).is_file():
             raise ValueError(f"{args.db}: no such database")

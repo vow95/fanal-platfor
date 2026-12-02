@@ -37,8 +37,10 @@ cybrx/
 │   ├── risk.py               likelihood × impact → risk_rating
 │   ├── store.py              SQLite, de-duplication
 │   ├── report.py             HTML report
-│   ├── audit.py              audit log
-│   └── cli.py
+│   ├── profiles.py           scan depth × speed presets → runner options (SPEC §7a)
+│   ├── audit.py              append-only, hash-chained audit log (SBD-50/51/52)
+│   ├── cli.py                `python -m cybrx scan | findings | set-status | report | audit-verify`
+│   └── __main__.py
 ├── templates/report.html
 └── tests/                    pytest, one test file per module
 ```

@@ -27,19 +27,22 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from cybrx import normalize as nz
 from cybrx import risk
 from cybrx.normalize import Asset, Evidence, Finding, ServiceInfo
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+LOCK_TIMEOUT_SECONDS = 10.0   # wait this long for another CybrX process holding the database lock
+# Version history: 1 = task 1.5; 2 = task 1.7 adds scans.metadata (JSON: profile, tool versions, scope).
 STATUSES = ("open", "fixed", "accepted-risk", "false-positive", "verified")
 # Statuses a person set on purpose; a re-scan must not undo them.
 _KEEP_STATUS = ("accepted-risk", "false-positive", "verified")
@@ -60,7 +63,8 @@ CREATE TABLE IF NOT EXISTS scans (
     targets        TEXT NOT NULL,              -- JSON list of scanned IPs/CIDRs
     started_at     TEXT NOT NULL,
     finished_at    TEXT,
-    stopped_reason TEXT
+    stopped_reason TEXT,
+    metadata       TEXT                        -- JSON for the report appendix (task 1.7), may be NULL
 );
 
 CREATE TABLE IF NOT EXISTS assets (
@@ -152,15 +156,41 @@ def _iso(dt: datetime) -> str:
     return nz._fmt(dt)
 
 
+def _check_private_file(name: str, dir_fd: int, what: str) -> bool:
+    """True if the file exists and is safe (regular, yours, mode 0600); False if absent; else ValueError."""
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{name}: {what} is not a regular file (symlink?)")
+    if st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError(f"{name}: {what} must be owned by you and private; run: chmod 600 {name}")
+    return True
+
+
 def _open_private(path: Path) -> None:
-    """Create the database file owner-only before SQLite opens it (SBD-44)."""
-    if not path.parent.exists():
-        path.parent.mkdir(mode=0o700, parents=True)
-    if not path.exists():
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        os.close(fd)
-    elif path.is_symlink():
-        raise ValueError(f"{path}: refusing to open a symlinked database")
+    """Make sure the database file is safe before SQLite opens it (SBD-44, R1-12).
+
+    - the folder path is walked without following symlinks and must not be writable by others
+      (report._trusted_dir); a missing folder is created 0700;
+    - a missing database is created owner-only (0600); an existing one must be a regular file owned
+      by you with no group/other permissions; the same holds for SQLite's side files
+      (-journal, -wal, -shm), which SQLite creates with the database's own mode.
+    Example: an existing cybrx.db with mode 0644 -> ValueError("... run: chmod 600 cybrx.db").
+    """
+    from cybrx.report import _trusted_dir      # shared safe-folder walk (task 1.6, R4-01)
+
+    dir_fd = _trusted_dir(path)
+    try:
+        if not _check_private_file(path.name, dir_fd, "database"):
+            fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600,
+                         dir_fd=dir_fd)
+            os.close(fd)
+        for suffix in ("-journal", "-wal", "-shm"):
+            _check_private_file(path.name + suffix, dir_fd, "database side file")
+    finally:
+        os.close(dir_fd)
 
 
 class Store:
@@ -174,15 +204,67 @@ class Store:
     def __init__(self, path: str | Path = ":memory:") -> None:
         if str(path) != ":memory:":
             _open_private(Path(path))
-        self._db = sqlite3.connect(str(path), isolation_level=None)   # explicit transactions below
+        # timeout: wait up to 10 s for another CybrX process holding the database lock.
+        self._db = sqlite3.connect(str(path), isolation_level=None, timeout=LOCK_TIMEOUT_SECONDS)
         self._db.row_factory = sqlite3.Row
+        try:
+            self._check_schema()
+        except BaseException:
+            self._db.close()
+            raise
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.executescript(_SCHEMA)
         self._db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
                          (str(SCHEMA_VERSION),))
         version = self._db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+        if version == "1":
+            self._migrate_1_to_2()
+            version = "2"
         if version != str(SCHEMA_VERSION):
             raise ValueError(f"database schema {version} is not supported (expected {SCHEMA_VERSION})")
+
+    def _check_schema(self) -> None:
+        """Refuse an unsupported or foreign database BEFORE anything is written to it (R1-13).
+
+        Accepted: an empty file (new database), schema 1 (migrated below) or schema 2.
+        """
+        tables = {r[0] for r in self._db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not tables:
+            return
+        if "meta" not in tables:
+            raise ValueError("not a CybrX database")
+        row = self._db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        version = row[0] if row else None
+        if version not in ("1", str(SCHEMA_VERSION)):
+            shown = version if isinstance(version, str) and version.isdigit() and len(version) < 6 else "unknown"
+            raise ValueError(f"database schema {shown} is not supported (expected {SCHEMA_VERSION})")
+
+    def bind_audit_log(self, audit_path: str | Path) -> None:
+        """Bind this database to one audit log (R1-03). The first audited command records the log's real
+        path; every later audited command must use the same file, so an entry cannot be sent elsewhere.
+
+        Example: scans/cybrx.db bound to /home/kali/cybrx/scans/audit.log; `--audit /tmp/other.log`
+        -> ValueError.
+        """
+        real = os.path.realpath(audit_path)
+        with self._tx():
+            row = self._db.execute("SELECT value FROM meta WHERE key = 'audit_log'").fetchone()
+            if row is None:
+                self._db.execute("INSERT INTO meta (key, value) VALUES ('audit_log', ?)", (real,))
+            elif row[0] != real:
+                raise ValueError(f"this database writes its audit log to {row[0]}; use that file (--audit)")
+
+    def audit_log_path(self) -> str | None:
+        row = self._db.execute("SELECT value FROM meta WHERE key = 'audit_log'").fetchone()
+        return row[0] if row else None
+
+    def _migrate_1_to_2(self) -> None:
+        """Add scans.metadata to a task-1.5 database. Existing rows keep NULL (shown as "Not recorded")."""
+        with self._tx():
+            columns = {r["name"] for r in self._db.execute("PRAGMA table_info(scans)")}
+            if "metadata" not in columns:
+                self._db.execute("ALTER TABLE scans ADD COLUMN metadata TEXT")
+            self._db.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
 
     def __enter__(self) -> "Store":
         return self
@@ -199,15 +281,39 @@ class Store:
     # --- scans ---------------------------------------------------------------------------------------
 
     def start_scan(self, group: Group, tools: Iterable[str], targets: Iterable[str],
-                   started_at: datetime | None = None) -> str:
-        """Record a scan and return its UUID."""
+                   started_at: datetime | None = None, metadata: dict | None = None) -> str:
+        """Record a scan and return its UUID.
+
+        metadata: facts for the report appendix (report.ReportMetadata fields), e.g.
+        {"depth": "standard", "speed": "normal", "tool_versions": [["nmap", "7.99"]], "scope_allow": [...]}.
+        It is validated again whenever a report is built.
+        """
         scan_id = str(uuid.uuid4())
         with self._tx():
             self._db.execute(
-                "INSERT INTO scans (id, customer, group_name, tools, targets, started_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO scans (id, customer, group_name, tools, targets, started_at, metadata) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (scan_id, group.customer, group.name, json.dumps(list(tools)), json.dumps(list(targets)),
-                 _iso(started_at or _utcnow())))
+                 _iso(started_at or _utcnow()), json.dumps(metadata) if metadata is not None else None))
         return scan_id
+
+    def latest_metadata(self, group: Group) -> dict | str | None:
+        """Metadata of the group's most recent finished scan that recorded any, else None.
+
+        Unreadable stored metadata is returned as the string "corrupt", which report.metadata_from()
+        rejects as invalid (so a customer report is refused instead of silently missing its appendix).
+        """
+        row = self._db.execute(
+            "SELECT metadata FROM scans WHERE customer = ? AND group_name = ? AND finished_at IS NOT NULL "
+            "AND metadata IS NOT NULL ORDER BY finished_at DESC, started_at DESC LIMIT 1",
+            (group.customer, group.name)).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["metadata"])
+        except ValueError:
+            return "corrupt"
+        return data if isinstance(data, dict) else "corrupt"
 
     def finish_scan(self, group: Group, scan_id: str, finished_at: datetime | None = None,
                     stopped_reason: str | None = None) -> None:
@@ -321,7 +427,8 @@ class Store:
              f.description, _evidence_json(evidence), f.remediation, json.dumps(list(f.references)), status,
              needs_validation, f.first_seen, f.last_seen, scan_id, row["id"]))
 
-    def set_status(self, group: Group, fingerprint: str, status: str) -> None:
+    def set_status(self, group: Group, fingerprint: str, status: str,
+                   before_commit: Callable[[], None] | None = None) -> None:
         """Record a person's decision, e.g. after validation: set_status(g, fp, "verified").
 
         Validation state follows the status (SPEC §6):
@@ -329,6 +436,8 @@ class Store:
         - leaving "verified" or "false-positive" for any other status -> needs_validation = 1 again
           (example: verified -> open means the earlier check no longer stands);
         - otherwise the flag is kept.
+        before_commit runs inside the transaction after the change; if it raises (e.g. the audit entry
+        could not be written), the change is rolled back (R1-01).
         """
         if status not in STATUSES:
             raise ValueError("invalid status")
@@ -342,6 +451,8 @@ class Store:
                 (status, status, group.customer, group.name, fingerprint))
             if cur.rowcount != 1:
                 raise KeyError("no such finding in this group")
+            if before_commit is not None:
+                before_commit()
 
     def findings(self, group: Group, statuses: Iterable[str] | None = None) -> list[Finding]:
         """Stored findings of one group, sorted by risk then severity (CONVENTIONS.md §6)."""

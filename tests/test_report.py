@@ -557,20 +557,20 @@ def test_cli_builds_drafts_in_both_layouts(lab_db, tmp_path, capsys):
     assert "internal draft" in capsys.readouterr().out
 
 
-def test_cli_final_is_refused_until_validated(lab_db, tmp_path, capsys):
+def test_cli_final_is_handed_to_the_audited_cli(lab_db, tmp_path, capsys):
+    # Task 1.7 (R1-02/R1-10): customer reports are only built by `python -m cybrx report --final`, which
+    # checks the scan history and audits the export. This lab CLI builds drafts only - even when every
+    # finding is verified.
     out = tmp_path / "reports" / "final.html"
-    for layout in rp.LAYOUTS:
-        assert rp.main(["--db", lab_db, "--group", "metasploitable", "--layout", layout, "--final",
-                        "--out", str(out)]) == 3
-    assert not out.exists() and "is not verified" in capsys.readouterr().err
     group = Group("lab", "metasploitable")
     with Store(lab_db) as db:
         for f in db.findings(group):
             if f.needs_validation:
                 db.set_status(group, f.fingerprint, "verified")
-    assert rp.main(["--db", lab_db, "--group", "metasploitable", "--final", "--print", "--out", str(out)]) == 0
-    html = out.read_text()
-    assert "Customer report" in html and "DRAFT" not in html and '" open>' in html
+    for layout in rp.LAYOUTS:
+        assert rp.main(["--db", lab_db, "--group", "metasploitable", "--layout", layout, "--final",
+                        "--out", str(out)]) == 3
+    assert not out.exists() and "python -m cybrx report --final" in capsys.readouterr().err
 
 
 def test_cli_missing_database_is_an_error_and_creates_nothing(tmp_path, capsys):

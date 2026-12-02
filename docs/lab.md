@@ -78,3 +78,37 @@ python -m cybrx.report --db scans/cybrx.db --group metasploitable --layout vuln 
   value fails the report's checks. Validate first: status `verified` or `false-positive` (`Store.set_status`;
   a CLI for it comes with task 1.7). Moving a finding out of `verified` makes it need validation again.
 - `--print`: every finding, proof and reference open, for printing / PDF.
+
+
+## One command (task 1.7)
+
+```
+python -m cybrx scan --group metasploitable --targets 192.168.56.104 --by "Lab Owner"
+```
+Runs scope check → nmap → nuclei → normalize → store (`scans/cybrx.db`) → two draft reports (`scans/reports/`),
+and writes every step to the audit log (`scans/audit.log`). Options: `--depth quick|standard|thorough`,
+`--speed gentle|normal|fast` (SPEC §7a), `--hours` (lab authorisation, default 4). Exit code 0 = done,
+1 = a tool was stopped (partial results), 2 = error or nothing in scope.
+
+Then validate and build the customer report:
+```
+python -m cybrx findings --group metasploitable                  # IDs; * = High/Critical not verified
+python -m cybrx set-status --group metasploitable --finding <ID> --status verified --by "Lab Owner"
+python -m cybrx report --group metasploitable --final            # refused (exit 3) until all * are verified
+python -m cybrx audit-verify                                     # checks the audit log hash chain
+```
+`--by` is a person's name (letters, spaces, `. ' -`). A task-1.5 database is upgraded automatically (schema 2).
+
+Rules worth knowing (task 1.7 review):
+- **One audit log per database:** `audit.log` next to the database (e.g. `scans/audit.log`). The database
+  records it; another `--audit` file is refused.
+- **Private files:** the `scans` folder must be `chmod 700` and the database `chmod 600`; CybrX refuses shared ones.
+- **Partial scans:** if a tool exits with an error, is stopped, skipped, or its output is cut or unreadable, the
+  scan is stored as `partial` (exit code 1, reasons in the audit log). A customer report needs the latest scan to
+  be complete, with its scope and profile recorded.
+- **Customer reports** are built only by `python -m cybrx report --final` (audited). `python -m cybrx.report`
+  builds drafts.
+- **Lab networks:** `CYBRX_LAB_NETWORKS` may only list private ranges (10/8, 172.16/12, 192.168/16, fc00::/7)
+  no larger than a /16, outside the always-deny list; anything else stops CybrX at start. A private range can
+  still be a real company network, so keep the lab VMs on a host-only network with no route out: that
+  network setting, not CybrX, is the independent control.

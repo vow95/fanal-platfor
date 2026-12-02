@@ -411,7 +411,9 @@ def _redact(raw: object) -> str:
     """
     text = str(raw)
     if "://" not in text:
-        return text[:200]
+        # Not a URL: still mask key=value secrets ("x;password=hunter2" -> "x;password=h*****").
+        from cybrx.sanitize import redact_text   # local import: sanitize must not depend on scope
+        return redact_text(text, 200)
     try:
         parts = urlsplit(text)
         host = parts.hostname or ""
@@ -429,7 +431,7 @@ def _log_block(scope: Scope, decision: Decision) -> None:
         logger.warning(json.dumps({
             "event": "target_blocked",
             "target": _redact(decision.target),
-            "reason": decision.reason,
+            "reason": _redact(decision.reason),
             "resolved_ips": list(decision.resolved_ips),
             "authorised_by": scope.authorised_by,
         }))
