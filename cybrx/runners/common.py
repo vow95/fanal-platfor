@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 from cybrx import config
+from cybrx.sanitize import redact_text
 from cybrx.scope import Decision, Scope, parse_target
 
 logger = logging.getLogger("cybrx.runner")
@@ -89,8 +90,10 @@ def _is_ip(value: str) -> bool:
 
 
 def log_refused(refused: Iterable[Decision]) -> None:
+    """Log targets a runner refused. Target text is redacted (SBD-44): "http://h/?token=x" -> "...token=x*****"."""
     for d in refused:
-        logger.warning(json.dumps({"event": "target_refused", "target": d.target, "reason": d.reason}))
+        logger.warning(json.dumps({"event": "target_refused", "target": redact_text(d.target, 200),
+                                   "reason": redact_text(d.reason, 200)}))
 
 
 @dataclass(frozen=True)
@@ -152,12 +155,60 @@ def supervise(
         except BaseException:
             _stop(proc)
             raise
+    # A tool that exits before the loop saw its file grow is checked here too, so an oversized
+    # output is never silently cut and accepted as complete.
+    if reason is None and (_size(output_path) > max_output_bytes or _size(stderr_path) > MAX_STDERR_BYTES):
+        reason = "output_limit"
     output = b""
     if output_path.exists():
         with open(output_path, "rb") as fh:
             output = fh.read(max_output_bytes)
     stderr = stderr_path.read_bytes()[:10_000].decode("utf-8", "replace") if stderr_path.exists() else ""
     return Supervised(proc.returncode, reason, output, stderr)
+
+
+VERSION_OUTPUT_LIMIT = 64 * 1024
+
+
+def bounded_run(cmd: list[str], *, timeout: float = 15, limit: int = VERSION_OUTPUT_LIMIT,
+                popen: Callable[..., Any] = subprocess.Popen) -> str | None:
+    """Run a short informational command (e.g. `nmap --version`) with a time AND output limit (SBD-13).
+
+    Reads at most `limit` bytes of combined stdout/stderr; a process that runs past `timeout` or prints
+    more is killed. Returns the text, or None if it could not run, timed out or printed too much.
+    """
+    import threading
+
+    try:
+        proc = popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                     shell=False, close_fds=True)
+    except OSError:
+        return None
+    timed_out = threading.Event()
+
+    def _expire() -> None:
+        timed_out.set()
+        proc.kill()
+
+    timer = threading.Timer(timeout, _expire)
+    timer.start()
+    too_much = False
+    try:
+        data = proc.stdout.read(limit + 1)
+        too_much = len(data) > limit
+        if too_much:
+            proc.kill()
+        proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        proc.kill()
+        return None
+    finally:
+        timer.cancel()
+        if proc.stdout:
+            proc.stdout.close()
+    if too_much or timed_out.is_set():
+        return None
+    return data.decode("utf-8", "replace")
 
 
 def _expires_at(record: dict) -> datetime:

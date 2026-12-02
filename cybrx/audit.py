@@ -25,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +37,29 @@ from cybrx.sanitize import clean, redact_text
 GENESIS = "0" * 64
 MAX_LINE_BYTES = 64 * 1024
 _EVENT_CHARS = set("abcdefghijklmnopqrstuvwxyz_")
+_KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+# Fields that identify who did what to which group: never dropped or summarised (R1-04).
+CORE_FIELDS = ("ts", "run_id", "event", "os_user", "authorised_by", "by", "customer", "group", "scan_id",
+               "fingerprint", "status", "mode", "tool", "prev")
+
+
+def _key(name: Any, index: int) -> str:
+    """Audit field names are fixed identifiers. Anything else (e.g. "key=TOPSECRET") becomes "field_<n>"."""
+    return name if isinstance(name, str) and _KEY_RE.fullmatch(name) else f"field_{index}"
+
+
+def _summary(value: Any) -> dict:
+    """A bounded stand-in for an oversized value: count, a few items and a hash of the whole (R1-04).
+
+    Example: 200 long target strings -> {"summarised": true, "count": 200, "first": [...3], "sha256": "…"}.
+    The hash lets the full list be matched later against the scan record without storing it here.
+    """
+    encoded = json.dumps(value, sort_keys=True, ensure_ascii=True).encode()
+    out: dict = {"summarised": True, "sha256": hashlib.sha256(encoded).hexdigest(), "bytes": len(encoded)}
+    if isinstance(value, list):
+        out["count"] = len(value)
+        out["first"] = [v if not isinstance(v, str) else v[:200] for v in value[:3]]
+    return out
 
 
 def _utc() -> str:
@@ -54,9 +78,12 @@ def _safe(value: Any, depth: int = 0) -> Any:
     if isinstance(value, str):
         return redact_text(value, 500)
     if isinstance(value, (list, tuple)):
-        return [_safe(v, depth + 1) for v in list(value)[:200]]
+        items = [_safe(v, depth + 1) for v in value]
+        return items if len(items) <= 200 else _summary(items)   # long lists: summarised, never cut silently
     if isinstance(value, dict):
-        return {clean(str(k), 40): _safe(v, depth + 1) for k, v in list(value.items())[:50]}
+        if len(value) > 50:
+            return _summary({_key(k, i): _safe(v, depth + 1) for i, (k, v) in enumerate(value.items())})
+        return {_key(k, i): _safe(v, depth + 1) for i, (k, v) in enumerate(value.items())}
     return f"[{type(value).__name__}]"
 
 
@@ -122,14 +149,21 @@ class AuditLog:
         fcntl.flock(self._fd, fcntl.LOCK_EX)
         try:
             entry = {"ts": _utc(), "run_id": self.run_id, "event": event}
-            for key, value in fields.items():
-                if key not in entry:
-                    entry[clean(key, 40)] = _safe(value)
+            for index, (key, value) in enumerate(fields.items()):
+                name = _key(key, index)
+                if name not in entry and name != "prev":
+                    entry[name] = _safe(value)
             entry["prev"] = self._last_hash()
             line = json.dumps(entry, separators=(",", ":"), ensure_ascii=True).encode()
-            if len(line) > MAX_LINE_BYTES:
-                entry = {k: entry[k] for k in ("ts", "run_id", "event", "prev")}
-                entry["truncated"] = True
+            # Too big: summarise the largest non-core fields one by one; core attribution always stays.
+            while len(line) > MAX_LINE_BYTES:
+                candidates = sorted((k for k in entry if k not in CORE_FIELDS and k != "summarised" and not
+                                     (isinstance(entry[k], dict) and entry[k].get("summarised"))),
+                                    key=lambda k: len(json.dumps(entry[k], ensure_ascii=True)), reverse=True)
+                if not candidates:
+                    raise ValueError("audit entry too large even after summarising")
+                entry[candidates[0]] = _summary(entry[candidates[0]])
+                entry["summarised"] = True
                 line = json.dumps(entry, separators=(",", ":"), ensure_ascii=True).encode()
             os.write(self._fd, line + b"\n")
             os.fsync(self._fd)

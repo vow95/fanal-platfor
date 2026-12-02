@@ -55,11 +55,37 @@ if MODE not in ("development", "production"):
     raise ValueError(f"CYBRX_MODE must be 'development' or 'production', got {MODE!r}")
 
 # Development lab boundary (docs/lab.md). Cannot be widened by a scope's allow-list.
-LAB_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = tuple(
-    ipaddress.ip_network(n.strip())
-    for n in os.environ.get("CYBRX_LAB_NETWORKS", "192.168.56.0/24").split(",")
-    if n.strip()
-)
+# Trust boundary (R1-14): CYBRX_LAB_NETWORKS is operator configuration on the lab machine. To stop an
+# accidental or hostile override from pointing development mode at the internet, every lab network must be
+# a private range (RFC 1918 / IPv6 ULA), outside the always-deny list, and at most a /16 (IPv4) or /64
+# (IPv6). Private ranges can still be a real company network, so the lab VM's own host-only network
+# and egress firewall remain the independent control (docs/lab.md).
+_LAB_PRIVATE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+
+
+def _lab_networks(raw: str) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    nets = []
+    for part in raw.split(","):
+        if not part.strip():
+            continue
+        try:
+            net = ipaddress.ip_network(part.strip())
+        except ValueError:
+            raise ValueError(f"CYBRX_LAB_NETWORKS: {part.strip()[:50]!r} is not a network") from None
+        if not any(net.version == p.version and net.subnet_of(p) for p in _LAB_PRIVATE):
+            raise ValueError(f"CYBRX_LAB_NETWORKS: {net} is not a private range (10/8, 172.16/12, 192.168/16, fc00::/7)")
+        if net.prefixlen < (16 if net.version == 4 else 64):
+            raise ValueError(f"CYBRX_LAB_NETWORKS: {net} is larger than a /16 (IPv4) or /64 (IPv6)")
+        if any(net.version == d.version and net.overlaps(d) for d in ALWAYS_DENY_NETWORKS):
+            raise ValueError(f"CYBRX_LAB_NETWORKS: {net} overlaps an always-deny range")
+        nets.append(net)
+    if not nets:
+        raise ValueError("CYBRX_LAB_NETWORKS is empty")
+    return tuple(nets)
+
+
+LAB_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = _lab_networks(
+    os.environ.get("CYBRX_LAB_NETWORKS", "192.168.56.0/24"))
 
 # Lab addresses that are never scanned: the host machine and VirtualBox's DHCP server (docs/lab.md).
 LAB_DENY: tuple[str, ...] = tuple(

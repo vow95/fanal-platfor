@@ -149,7 +149,7 @@ def test_scan_writes_the_audit_trail(lab):
     events = lab.events()
     names = [e["event"] for e in events]
     assert names == ["run_started", "tool_versions", "scope", "scan_started", "scan_finished", "scan_started",
-                     "scan_finished", "scan_stored", "report_written", "run_finished"]
+                     "scan_finished", "scan_stored", "report_export_started", "report_written", "run_finished"]
     assert len({e["run_id"] for e in events}) == 1
     start = events[0]
     assert start["authorised_by"] == "Lab Owner" and start["os_user"] and start["targets"] == [HOST]
@@ -257,10 +257,11 @@ def test_nmap_top_ports_is_validated(kwargs):
 def test_stopped_tool_gives_a_partial_result_with_exit_1(lab):
     deps = lab.deps(nuclei_wrap=lambda raw: replace(raw, stopped_reason="timeout"))
     assert lab.scan(deps=deps) == 1
-    assert "nuclei: timeout" in lab.err.getvalue()
+    assert "nuclei: stopped (timeout)" in lab.err.getvalue() and "PARTIAL" in lab.err.getvalue()
     assert lab.events()[-1]["status"] == "partial"
     with Store(lab.db) as db:
-        assert db.scans(GROUP)[0]["stopped_reason"] == "timeout"
+        assert db.scans(GROUP)[0]["stopped_reason"] == "partial"
+    assert any(e["event"] == "scan_incomplete" and "nuclei: stopped (timeout)" in e["issues"] for e in lab.events())
 
 
 def test_missing_tool_is_a_clean_error_and_audited(lab):
@@ -284,24 +285,15 @@ def test_unknown_tool_versions_are_not_invented(lab):
 
 
 def test_tool_versions_are_asked_through_the_runners():
-    def fake_run(cmd, **kwargs):
+    def fake(cmd):
         if "--version" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, "Nmap version 7.99 ( https://nmap.org )\n", "")
-        return subprocess.CompletedProcess(cmd, 0, "", "[INF] Nuclei Engine Version: v3.11.1\n"
-                                                       "[INF] Nuclei Templates Version: v10.5.3\n")
-    assert nmap_runner.tool_version(fake_run) == "7.99"
-    assert nuclei_runner.tool_versions(fake_run) == {"nuclei": "3.11.1", "nuclei_templates": "10.5.3"}
-
-    def broken(cmd, **kwargs):
-        if "--version" in cmd:
-            raise FileNotFoundError("nmap")
-        return subprocess.CompletedProcess(cmd, 0, "Nuclei Engine Version: <script>", "")
-    assert nmap_runner.tool_version(broken) is None
-    assert nuclei_runner.tool_versions(broken) == {"nuclei": None, "nuclei_templates": None}
-
-    def timeout(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 15)
-    assert nmap_runner.tool_version(timeout) is None
+            return "Nmap version 7.99 ( https://nmap.org )\n"
+        return "[INF] Nuclei Engine Version: v3.11.1\n[INF] Nuclei Templates Version: v10.5.3\n"
+    assert nmap_runner.tool_version(fake) == "7.99"
+    assert nuclei_runner.tool_versions(fake) == {"nuclei": "3.11.1", "nuclei_templates": "10.5.3"}
+    assert nmap_runner.tool_version(lambda cmd: None) is None
+    assert nuclei_runner.tool_versions(lambda cmd: "Nuclei Engine Version: <script>") == \
+        {"nuclei": None, "nuclei_templates": None}
 
 
 def test_no_subprocess_outside_the_runners():
